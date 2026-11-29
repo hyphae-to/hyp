@@ -618,12 +618,22 @@ impl LocalDaemonInner {
             return None;
         }
 
-        let meta_snapshot: HashMap<String, ClassifiedItemMeta> = self
-            .item_meta
-            .lock_state("item_meta lock poisoned")
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
+        let meta_snapshot = {
+            let mut guard = self.item_meta.lock_state("item_meta lock poisoned");
+            let mut snapshot = HashMap::with_capacity(pending.len());
+            if let Some(map) = guard.get_mut(session_id) {
+                for entry in &pending {
+                    if let Some(meta) = map.get_mut(&entry.receipt) {
+                        snapshot.insert(entry.receipt.clone(), meta.clone());
+                        // Claim the one-shot handoff before another Stop can select it.
+                        if scope == DrainScope::TurnBoundary {
+                            meta.claude_stop_handoff = false;
+                        }
+                    }
+                }
+            }
+            snapshot
+        };
 
         let mut candidates = Vec::with_capacity(pending.len());
 
@@ -773,12 +783,8 @@ impl LocalDaemonInner {
             if let Some(map) = guard.get_mut(session_id) {
                 for id in &batch.receipt_ids {
                     if let Some(m) = map.get_mut(id) {
-                        let repeated_at_stop = scope == DrainScope::TurnBoundary
-                            && m.claude_stop_handoff
-                            && m.notified;
-                        if scope == DrainScope::TurnBoundary {
-                            m.claude_stop_handoff = false;
-                        } else if !m.notified
+                        let repeated_at_stop = scope == DrainScope::TurnBoundary && m.notified;
+                        if !m.notified
                             && during_claude_turn
                             && m.urgency == DeliveryUrgency::Interrupt
                             && !m.burst_demoted

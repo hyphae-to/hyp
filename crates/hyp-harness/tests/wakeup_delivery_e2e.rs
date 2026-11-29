@@ -1959,9 +1959,19 @@ async fn test7_unified_hook_state_machine_interrupt_queue_notify_and_activity_le
             json!({ "session_id": "fsm-1" }),
         )
     };
-    let handoff = stop().await;
+    let (first, second) = tokio::join!(stop(), stop());
+    let mut continuations = [first, second]
+        .into_iter()
+        .filter(|reply| reply != &json!({}));
+    let handoff = continuations
+        .next()
+        .expect("Stop must hand off the unread interrupt");
     assert_eq!(handoff["decision"], "block");
     assert_eq!(handoff["reason"], post_int_ctx);
+    assert!(
+        continuations.next().is_none(),
+        "only one Stop can claim the handoff"
+    );
     assert_eq!(stop().await, json!({}));
     assert_eq!(node.db().local().pending_count(sid).unwrap(), 1);
     // Simulate agent calling `hyp_inbox` (acks unread item).
