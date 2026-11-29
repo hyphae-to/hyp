@@ -1950,6 +1950,20 @@ async fn test7_unified_hook_state_machine_interrupt_queue_notify_and_activity_le
         nudge_xport.take().is_empty(),
         "PostToolUse drain must cancel Interrupt grace fallback (0 nudges)"
     );
+    // The model may finish its earlier task after a PostToolUse notification without
+    // reading the new interrupt. Stop gives it one continuation, even if it ignores that too.
+    let stop = || {
+        run_h(
+            HarnessKind::Claude,
+            HookEvent::Stop,
+            json!({ "session_id": "fsm-1" }),
+        )
+    };
+    let handoff = stop().await;
+    assert_eq!(handoff["decision"], "block");
+    assert_eq!(handoff["reason"], post_int_ctx);
+    assert_eq!(stop().await, json!({}));
+    assert_eq!(node.db().local().pending_count(sid).unwrap(), 1);
     // Simulate agent calling `hyp_inbox` (acks unread item).
     {
         let db = node.db();
@@ -2032,7 +2046,19 @@ async fn test7_unified_hook_state_machine_interrupt_queue_notify_and_activity_le
         db.local().acknowledge_inbox(sid, &refs, now_ms()).unwrap();
     }
 
+    assert_eq!(
+        stop().await,
+        json!({}),
+        "acknowledged interrupts need no handoff"
+    );
+
     // 3. ACTIVE + QUEUE held across PostToolUse -> drained cleanly by TurnEnd (`Stop`) with 0 nudges!
+    run_h(
+        HarnessKind::Claude,
+        HookEvent::PreInvocation,
+        json!({"session_id": "fsm-1"}),
+    )
+    .await;
     daemon
         .ingest_inbound(InboundItem {
             session_id: sid.into(),

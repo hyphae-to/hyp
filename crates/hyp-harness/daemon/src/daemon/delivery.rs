@@ -8,6 +8,7 @@ use hyp_delivery_digest::selection::needs_midturn_reminder_timestamp;
 use hyp_delivery_digest::{
     BuiltDigestBatch, DigestCandidate, DigestPolicy, DrainScope, InboxDigest, build_digest,
 };
+use hyp_harness_ipc::protocol::HarnessKind;
 use hyp_harness_transport::transport::herdr::is_valid_herdr_template;
 use hyp_harness_transport::transport::openclaw::{
     REASON_OPENCLAW_GATEWAY_UNAVAILABLE, REASON_OPENCLAW_INVALID_SESSION_KEY,
@@ -424,6 +425,7 @@ impl LocalDaemonInner {
                 channel: classification.parsed.channel,
                 is_announcement,
                 notified: entry.notified,
+                claude_stop_handoff: false,
                 claude_channel_wake: ClaudeChannelWake::Fresh,
                 is_wake_notice,
             },
@@ -632,7 +634,10 @@ impl LocalDaemonInner {
                 continue;
             }
             let burst_demoted = meta.is_some_and(|m| m.burst_demoted);
-            let already_notified = entry.notified || meta.is_some_and(|m| m.notified);
+            let stop_handoff =
+                scope == DrainScope::TurnBoundary && meta.is_some_and(|m| m.claude_stop_handoff);
+            let already_notified =
+                !stop_handoff && (entry.notified || meta.is_some_and(|m| m.notified));
 
             let parsed = hyp_node::delivery::ParsedMailboxSource::from_entry(&entry);
             let channel = meta.and_then(|m| m.channel.clone()).or(parsed.channel);
@@ -735,10 +740,22 @@ impl LocalDaemonInner {
 
     /// Commits a delivered [`PackedDeliveryBatch`]:
     /// - All counted digest receipts stay `unread` (`Pending`) in `NodeDb` and are marked
-    ///   `notified = 1`, so neither hooks nor push transports duplicate the same digest until a
-    ///   new item arrives or the agent reads them via `hyp_inbox`.
+    ///   `notified = 1`. Claude Stop may hand off an unread in-turn interrupt once.
     pub(super) fn commit_delivered_batch(&self, session_id: &str, batch: &PackedDeliveryBatch) {
+        self.commit_delivered_batch_scoped(session_id, batch, DrainScope::PushFlush);
+    }
+
+    pub(super) fn commit_delivered_batch_scoped(
+        &self,
+        session_id: &str,
+        batch: &PackedDeliveryBatch,
+        scope: DrainScope,
+    ) {
         let now = self.current_time_ms();
+        let during_claude_turn = scope != DrainScope::TurnBoundary
+            && self
+                .active_session_lease(session_id)
+                .is_some_and(|(harness, _)| harness == HarnessKind::Claude);
         {
             let db = self.node.db();
             let notified_ids: Vec<&str> = batch.receipt_ids.iter().map(String::as_str).collect();
@@ -756,8 +773,22 @@ impl LocalDaemonInner {
             if let Some(map) = guard.get_mut(session_id) {
                 for id in &batch.receipt_ids {
                     if let Some(m) = map.get_mut(id) {
+                        let repeated_at_stop = scope == DrainScope::TurnBoundary
+                            && m.claude_stop_handoff
+                            && m.notified;
+                        if scope == DrainScope::TurnBoundary {
+                            m.claude_stop_handoff = false;
+                        } else if !m.notified
+                            && during_claude_turn
+                            && m.urgency == DeliveryUrgency::Interrupt
+                            && !m.burst_demoted
+                        {
+                            m.claude_stop_handoff = true;
+                        }
                         m.notified = true;
-                        sources_delivered.insert(m.burst_source_key.clone());
+                        if !repeated_at_stop {
+                            sources_delivered.insert(m.burst_source_key.clone());
+                        }
                     }
                 }
             }

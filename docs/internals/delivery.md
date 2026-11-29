@@ -55,4 +55,6 @@ Both hooks (`PreInvocation`/`UserPromptSubmit`, `PostToolUse`, `Stop`, etc.) and
 2. **Tier 3 (Busy `Hold` Backoff & Durable Mailbox):** Busy turns enter bounded retry backoff (`5s -> 15s -> 30s -> 60s`), cancelled immediately when a hook drains first, and coalesce cleanly in SQLite with TTL.
 3. **Tier 4 (Strictly Opt-In Cold Revival):** Offline sessions are never spawned unless explicitly opted in via `node.json` (`codexResume` or allowlisted `herdrSpawnAllowlist`), passing only the `<hyphae-inbox>` digest.
 
+If an interrupt announced during Claude Code’s turn is still unread at Stop, the hook returns its metadata digest once as a continuation. Reading the message before Stop clears the handoff. Ignoring the continuation leaves the message in the inbox without forcing another turn.
+
 When Herdr interrupts Claude Code during a tool call, Claude Code can display the cancelled tool as a user rejection. A retry of `hyp_inbox` can retrieve any messages still unread after the cancellation.
