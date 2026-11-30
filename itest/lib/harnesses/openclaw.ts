@@ -281,8 +281,9 @@ export class OpenClawHarness {
       }
       // /healthz only proves the listener is live. /readyz also gates startup
       // sidecars, agent database admission and request preparation. Probe it
-      // directly: waiting for a log then cold-starting another CLI consumed the
-      // remaining startup budget on macOS (and could select another Node runtime).
+      // directly, without cold-starting another CLI. The endpoint is public and
+      // pickFreePort releases before spawn, so corroborate with this child's
+      // ready log before admission; a foreign listener must not satisfy the gate.
       try {
         const probe = await fetch(`http://127.0.0.1:${this.gatewayPort}/readyz`, {
           signal: AbortSignal.timeout(Math.min(2_000, Math.max(1, deadline - Date.now()))),
@@ -292,6 +293,8 @@ export class OpenClawHarness {
         lastDetail = `HTTP ${probe.status}: ${body.slice(0, 300)}`;
         const health: unknown = JSON.parse(body);
         if (
+          (this.gatewayProc.stdout.includes("[gateway] ready") ||
+            this.gatewayProc.stderr.includes("[gateway] ready")) &&
           probe.status === 200 &&
           health !== null &&
           typeof health === "object" &&
