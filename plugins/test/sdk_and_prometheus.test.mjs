@@ -1261,7 +1261,8 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
     },
   });
   const send = (msg) => child.channel.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
-  createInterface({ input: child.channel }).on("line", (line) => {
+  const lines = createInterface({ input: child.channel });
+  lines.on("line", (line) => {
     const msg = JSON.parse(line);
     if (msg.method === "hyphae/publish") {
       events.push(msg.params.event);
@@ -1276,7 +1277,11 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
 
   return {
     events, posts, updates, history, stderr: child.stderr,
-    async stop() { child.child.kill("SIGTERM"); await child.waitExit(); },
+    async stop() {
+      lines.close();
+      child.channel.destroy();
+      child.child.kill("SIGTERM"); await child.waitExit();
+    },
     envelope(envelope) { socket.write(wsTextFrame(JSON.stringify(envelope))); },
     deliveryFailed(reason) {
       send({ method: "hyphae/deliveryFailed", params: { target: "ops", reason } });
