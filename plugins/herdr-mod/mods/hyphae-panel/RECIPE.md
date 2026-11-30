@@ -22,7 +22,7 @@ Live per-pane Hyphae mesh status pills in every Herdr terminal header paired wit
 
 ## How it behaves
 
-- **Local panes:** Watches `~/.config/hyphae/ui` (or `<stateDir>/ui` from `node.json`, with `~/.config/hyphae/state/ui` fallback) via `watchFolder` + `readTextFile("state.json")` — zero subprocess spawns and zero polling.
+- **Local panes:** Watches `~/.config/hyphae/ui` (or `<stateDir>/ui` from `node.json`, with `~/.config/hyphae/state/ui` fallback) via `watchFolder` + `readTextFile("state.json")` — immediate watch updates plus a snapshot reread on the existing 10-second timer to recover missed events; zero subprocess spawns.
 - **Remote SSH spaces (`maple-relay/t4g`):** Deduplicates fetches across all panes on the same machine via `shared("hyphae.remoteCache")` and refreshes via `exec("hyp", ["inspect", "--all", "--json"], { on: machine })` every 10 s with exponential backoff up to 60 s on error.
 - **Clicking the header pill:** Publishes `shared("hyphae.selected")`. If the active layout has a `"hyphae"` child inside `"panel-body"`, selects and opens the right dock panel (`layout.select` + `layout.show`); otherwise opens `hyphae-panel` as a floating window overlay (`key: "hyphae-inspector"`).
 - **Keyboard in `hyphae-panel`:** `1`–`4` switch tabs, `r` refreshes, `Esc` blurs the mute input or closes the overlay. `cmd-shift-h` toggles `hyphae-panel` globally from `keys.json`.

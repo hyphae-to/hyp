@@ -14,6 +14,7 @@ import {
 } from "./ui-snapshot.js";
 export { sanitizeControlValue as stripControlChars, sanitizeUiText } from "./ui-snapshot.js";
 
+const LOCAL_RECOVERY_MS = 10_000;
 const REMOTE_REFRESH_MS = 10_000;
 const REMOTE_MAX_BACKOFF_MS = 60_000;
 const REMOTE_CACHE_KEY = "hyphae.remoteCache";
@@ -475,7 +476,7 @@ export async function executeSessionControl(host, action, target, payload = {}) 
 
 /**
  * Stateful per-mod-instance Hyphae client handling:
- * - Zero-polling local `watchFolder(<state_dir>/ui)` + `readTextFile(state.json)`
+ * - Local `watchFolder(<state_dir>/ui)` + bounded snapshot recovery on the host timer
  * - Explicit `watch.cancel()` cleanup via `dispose()` (called from `async close(cx)`)
  * - Deduplicated remote SSH machine cache (`shared("hyphae.remoteCache")`) with backoff
  */
@@ -487,6 +488,7 @@ export function createHyphaeClient(host) {
   let watchRunning = false;
   let disposed = false;
   let localLoadInFlight = false;
+  let localLoadedAt = null;
   const remoteInFlight = new Set();
 
   async function resolveLocalDirs() {
@@ -523,6 +525,7 @@ export function createHyphaeClient(host) {
       localSnapshot = null;
       return null;
     } finally {
+      localLoadedAt = Date.now();
       localLoadInFlight = false;
     }
   }
@@ -698,6 +701,14 @@ export function createHyphaeClient(host) {
     if (disposed) return;
     if (!watchRunning) {
       startLocalWatch(cx);
+    } else if (!localLoadInFlight &&
+      (localLoadedAt === null || Date.now() - localLoadedAt >= LOCAL_RECOVERY_MS)) {
+      // A missed folder event must not keep an acknowledged queue row cached forever.
+      // Reuse the pane/panel timer; watches still provide immediate updates.
+      cx.spawn(async (spawnCx) => {
+        await loadLocalOnce();
+        if (!disposed) spawnCx.notify();
+      });
     }
   }
 

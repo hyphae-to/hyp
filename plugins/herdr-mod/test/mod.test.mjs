@@ -432,6 +432,84 @@ test("createHyphaeClient cancels watchFolder cleanly on dispose and deduplicates
   assert.equal(cancelled, 1);
 });
 
+for (const modName of ["hyphae-pane", "hyphae-panel"]) {
+  test(`${modName}: timer recovers a delivered row after a missed folder notification`, async (t) => {
+    const { createHyphaeClient: makeClient } = await import(`../mods/${modName}/shared-client.js`);
+    let now = 1_700_000_000_000;
+    t.mock.method(Date, "now", () => now);
+    const session = {
+      sessionId: "claude:lead",
+      herdrTerminalId: "t1",
+      herdrCreatedMs: 100,
+      counts: { queued: 1 },
+      details: { queuedItems: [{
+        receipt: "receipt-1", source: "node/builder", receivedAt: now - 3_600_000,
+      }] },
+    };
+    let disk = { rev: 1, sessions: [session], byHerdrTerminal: { t1: session.sessionId } };
+    let reads = 0;
+    let watchCalls = 0;
+    let settleWatch;
+    const tasks = [];
+    const cx = { notify() {}, spawn(fn) { tasks.push(fn(cx)); } };
+    const tick = () => new Promise((resolve) => setImmediate(resolve));
+    const client = makeClient({
+      home: () => "/sanitized",
+      readTextFile: async (file) => {
+        if (!file.endsWith("/ui/state.json")) return null;
+        reads += 1;
+        return JSON.stringify(disk);
+      },
+      watchFolder: () => {
+        watchCalls += 1;
+        const watch = new Promise((resolve) => { settleWatch = resolve; });
+        watch.cancel = () => settleWatch([]);
+        return watch;
+      },
+      terminals: () => [{ address: "t1", created_ms: 100 }],
+    });
+    try {
+      client.ensureLocal(cx);
+      await tick();
+      const stale = client.resolveTerminal("t1").entry;
+      assert.equal(stale.counts.queued, 1);
+      assert.equal(formatRelativeAge(stale.details.queuedItems[0].receivedAt, now), "1h");
+
+      // The daemon acknowledges the row and replaces its projection, but the
+      // pending folder watch never resolves. Selection and terminal identity stay fixed.
+      disk = { ...disk, rev: 2, sessions: [{ ...session, counts: { queued: 0 }, details: { queuedItems: [] } }] };
+      now += 9_999;
+      client.ensureLocal(cx);
+      await tick();
+      assert.equal(reads, 1, "renders before the recovery interval must not reread disk");
+      now += 1;
+      client.ensureLocal(cx);
+      client.ensureLocal(cx);
+      await tick();
+      assert.equal(client.resolveTerminal("t1").entry.counts.queued, 0);
+      assert.deepEqual(client.resolveTerminal("t1").entry.details.queuedItems, []);
+      assert.deepEqual(client.getSnapshot(), parseSnapshotJson(JSON.stringify(disk)));
+      assert.equal(reads, 2, "concurrent recovery requests share the in-flight read");
+      assert.equal(watchCalls, 1, "recovery preserves the pending watcher");
+
+      // Healthy notifications still refresh immediately, before the next timer.
+      disk = { ...disk, rev: 3, sessions: [session] };
+      settleWatch(["/sanitized/.config/hyphae/ui/state.json"]);
+      await tick();
+      assert.deepEqual(client.getSnapshot(), parseSnapshotJson(JSON.stringify(disk)));
+      assert.equal(client.resolveTerminal("t1").entry.counts.queued, 1);
+    } finally {
+      client.dispose();
+      await Promise.all(tasks);
+    }
+    now += 10_000;
+    const readsAtDispose = reads;
+    client.ensureLocal(cx);
+    await tick();
+    assert.equal(reads, readsAtDispose, "disposed clients must not schedule recovery");
+  });
+}
+
 test("U5: multiple pane clients sharing shared() deduplicate in-flight remote SSH fetches via hyphae.remoteInFlight", async () => {
   const sharedStore = {};
   let execCalls = 0;
