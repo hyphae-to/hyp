@@ -245,7 +245,10 @@ export class OpenClawHarness {
     return res.json;
   }
 
-  async startGateway(readyTimeoutMs = 30_000): Promise<TrackedProcess> {
+  // macOS cold starts can still be preparing startup sidecars at 30s on the
+  // hosted runner. Give only gateway boot more headroom; readiness admission,
+  // per-probe bounds and agent-turn/RPC timeouts remain unchanged.
+  async startGateway(readyTimeoutMs = process.platform === "darwin" ? 60_000 : 30_000): Promise<TrackedProcess> {
     if (this.gatewayProc && !this.gatewayProc.exited) {
       return this.gatewayProc;
     }
