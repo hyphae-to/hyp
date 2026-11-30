@@ -1,6 +1,7 @@
 /** Focused real-CLI proof for parity's passkey/filter fixtures, without a harness install. */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { writeSubprocessGateFilter } from "../lib/gate-fixture.ts";
 import { HypCli } from "../lib/hyp-cli.ts";
@@ -53,12 +54,30 @@ test("parity gate: fresh signed policy operations, real quarantine, PTY release 
       assert.equal(JSON.stringify(await peer.inbox({ ack: false })).includes(marker), false);
       const approved = await hyp.approveQuarantinedPty(item.receipt);
       assert.equal(approved.exitCode, 0, approved.output);
-      await waitForCondition(async () => JSON.stringify(await peer.inbox({ ack: true })).includes(marker), 5_000, "approved event delivery");
-      assert.equal(JSON.stringify(await peer.inbox({ ack: true })).includes(marker), false, "released event delivered once");
+      const matchingRecords = (inbox: { items: { text: string }[] }) =>
+        inbox.items.filter(record => record.text.includes(marker)).length;
+      let delivered = 0;
+      await waitForCondition(async () => {
+        delivered += matchingRecords(await peer.inbox({ ack: true }));
+        return delivered > 0;
+      }, 5_000, "approved event delivery");
+      delivered += matchingRecords(await peer.inbox({ ack: true }));
+      assert.equal(delivered, 1, "count all matching records, including duplicates in the first ack batch");
       const log = await hyp.gate(["log"]);
       const rows: { receiptId: string; decision: string; stage: string; reviewer?: string }[] = log.json.data.entries;
       assert.ok(rows.some(row => row.receiptId === item.receipt && row.decision === "quarantine"));
       assert.ok(rows.some(row => row.receiptId === item.receipt && row.stage === "human_review" && row.reviewer === "itest-human"));
+      // The reaper must retain ceremony output for protocol handling without persisting capabilities.
+      const ceremonies = sandbox.reaper.list().filter(proc => proc.label.startsWith("passkey-"));
+      assert.ok(ceremonies.length >= 4);
+      assert.ok(ceremonies.every(proc => !fs.existsSync(proc.logPath)));
+      const forensics = await sandbox.writeForensics();
+      try {
+        const output = fs.readFileSync(path.join(forensics, "harness-stdout.log"), "utf8");
+        assert.equal(/#(?:enroll|drop)=/.test(output), false, "forensics must exclude ceremony capabilities");
+      } finally {
+        fs.rmSync(forensics, { recursive: true, force: true });
+      }
     } finally {
       await peer.mesh({ action: "leave" });
       await peer.close();

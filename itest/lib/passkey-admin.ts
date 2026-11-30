@@ -119,7 +119,7 @@ export class TestPasskeyAdmin {
     const { sandbox } = this.hyp;
     const proc = sandbox.reaper.spawn(`passkey-${fragmentName}`, this.hyp.bin, [
       ...args, "--state-dir", sandbox.paths.hyphaeStateDir, "--json",
-    ], { env: sandbox.env, stdio: ["ignore", "pipe", "pipe"] });
+    ], { env: sandbox.env, stdio: ["ignore", "pipe", "pipe"], persistOutput: false });
     try {
       const pattern = new RegExp(`https://[^\\s]+#${fragmentName}=([A-Za-z0-9_-]+)`);
       await waitForCondition(() => {
