@@ -281,7 +281,25 @@ impl HerdrTransport {
         };
 
         match send_out {
-            CommandOutcome::Completed { code: Some(0), .. } => PushOutcome::delivered(),
+            CommandOutcome::Completed {
+                code: Some(0),
+                stdout,
+                ..
+            } => {
+                // Claude may leave its root status at "done" while a local dialog takes input.
+                // hc can paste successfully yet explicitly report that no turn started.
+                if self.claude_turn_hooks
+                    && serde_json::from_str::<Value>(&stdout)
+                        .is_ok_and(|reply| reply.get("started") == Some(&Value::Bool(false)))
+                {
+                    PushOutcome::Reject {
+                        reason: "herdr_send_outcome_unknown".into(),
+                        interrupted,
+                    }
+                } else {
+                    PushOutcome::delivered()
+                }
+            }
             CommandOutcome::Completed {
                 code: Some(9 | 10), ..
             } => {
@@ -858,6 +876,43 @@ mod tests {
             pid: Some(4242),
             app: Some("codex".to_string()),
             bin: "hc".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_send_that_did_not_start_a_turn_is_unconfirmed() {
+        let transport = HerdrTransport::new(HerdrTarget {
+            app: Some("claude-code".into()),
+            ..pinned_target()
+        })
+        .with_claude_turn_hooks(true);
+        for (reply, expected) in [
+            (
+                r#"{"started":false,"status":"done","turn":1}"#,
+                PushOutcome::reject("herdr_send_outcome_unknown"),
+            ),
+            (
+                r#"{"started":true,"status":"done","turn":1}"#,
+                PushOutcome::delivered(),
+            ),
+            ("{}", PushOutcome::delivered()),
+        ] {
+            let runner = MockRunner::with_responses(vec![
+                ok_stdout(nested_get_json(
+                    "t3",
+                    1_700_000_000_000,
+                    4242,
+                    "claude-code",
+                    "done",
+                )),
+                ok_stdout(reply),
+            ]);
+            assert_eq!(
+                transport
+                    .deliver_with_runner(&runner, &test_digest(), PushMode::Queue)
+                    .await,
+                expected
+            );
         }
     }
 
