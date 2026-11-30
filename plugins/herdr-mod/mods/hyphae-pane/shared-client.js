@@ -142,6 +142,28 @@ export function findLayoutNode(node, id) {
   return null;
 }
 
+/** Resolve only columns that own Hyphae; unrelated sibling nodes are not hosts. */
+export function resolveHyphaeDock(root) {
+  const dedicated = findLayoutNode(root, "hyphae-panel");
+  const panel = dedicated && findLayoutNode(dedicated, "hyphae")
+    ? dedicated
+    : findLayoutNode(root, "panel");
+  if (!panel) return null;
+  const body = findLayoutNode(panel, "panel-body");
+  const stack = body && findLayoutNode(body, "hyphae") ? body : null;
+  if (panel !== dedicated && !stack) return null;
+  return { panel, stack };
+}
+
+/** Header and close share this ownership/active-tab check. */
+export function hyphaeCloseTarget(root, overlay) {
+  if (overlay) return { overlay };
+  const dock = resolveHyphaeDock(root);
+  if (!dock || dock.panel.hidden) return null;
+  if (dock.stack && dock.stack.active !== "hyphae") return null;
+  return { panel: dock.panel.id };
+}
+
 function createdMsMatches(expectedCreatedMs, sessionCreatedMs) {
   if (!Number.isFinite(expectedCreatedMs) || !Number.isFinite(sessionCreatedMs)) {
     return true;

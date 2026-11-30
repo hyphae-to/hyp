@@ -7,7 +7,7 @@ Native GPUI pane header status pills and expandable thread inspector for [Herdr]
 | Mod | Role | Placement |
 |---|---|---|
 | `mods/hyphae-pane/` | Drop-in replacement for Herdr's shipped `mods/pane` header with a right-aligned Hyphae live status pill (`pill.js`). Hidden on plain shells. | `pane.header.content.mod = "hyphae-pane"` |
-| `mods/hyphae-panel/` | Expandable **Hyphae Thread Inspector** (`Subs`, `Queue`, `Rules`, `Mesh`, `KV`, Focus Mode & Mute All toggles, metadata-only quarantine alert). | Right `panel-body` dock, floating window (`cmd-shift-h`), or split/tab pane |
+| `mods/hyphae-panel/` | Expandable **Hyphae Thread Inspector** (`Subs`, `Queue`, `Rules`, `Mesh`, `KV`, Focus Mode & Mute All toggles, metadata-only quarantine alert). | Dedicated `hyphae-panel` column, legacy `panel-body` dock, floating window (`cmd-shift-h`), or split/tab pane |
 | `keys.json` | Global shortcut `"cmd-shift-h": "mod.open:hyphae-panel"` (merged only if unbound). | `~/.config/herdr-app/keys.json` |
 
 Press `5` in the inspector to browse KV namespaces and keys. Select a key to request its preview, then select **Copy** to copy the displayed text.
@@ -65,6 +65,39 @@ const pill = renderHyphaePill({
   iconPath: "mods/my-pane/hyphae.svg",
 });
 ```
+
+## Dedicated Hyphae Column (Herdr 0.1.18)
+
+Custom layouts can keep Files and Changes in the legacy `panel` and place Hyphae
+in a sibling column with id `hyphae-panel` containing a descendant block with id
+`hyphae` and `content.mod = "hyphae-panel"`. For example, add this alongside the
+existing `panel` in your own layout:
+
+```json
+{
+  "id": "hyphae-panel",
+  "type": "column",
+  "hidden": true,
+  "children": [
+    { "id": "hyphae", "type": "block", "content": { "mod": "hyphae-panel" } }
+  ]
+}
+```
+
+Pill clicks update the selected terminal/session and show this column first.
+Closing it hides only `hyphae-panel`, keeping Files and Changes visible. Legacy
+`panel-body` layouts still select the Hyphae tab; their close button is available
+only while Hyphae is active. A floating inspector always closes its own overlay
+first, even when a dock exists. Only a `panel-body` actually containing Hyphae
+registers it in `workspace.panels`.
+
+Optionally bind a shortcut in your custom layout configuration to
+`layout.toggle:hyphae-panel` (for example, use that action for `cmd-shift-h` in
+`keys.json`). This action requires the dedicated column; the default remains
+`mod.open:hyphae-panel` for floating inspectors in every layout. Install/update
+preserves existing bindings and does not create or replace custom columns. Keep
+custom header composition in your own layout; symlink and custom-header safety
+rules still apply.
 
 ## Verification
 

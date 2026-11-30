@@ -176,6 +176,10 @@ function patchTree(tree) {
       changed = true;
     }
   }
+  const dedicated = findNode(tree, "hyphae-panel");
+  if (dedicated && findNode(dedicated, "hyphae")) {
+    return { status: changed ? "patched" : "already_configured" };
+  }
   const panelBody = findNode(tree, "panel-body");
   if (panelBody && Array.isArray(panelBody.children)) {
     if (!panelBody.children.some((c) => c && c.id === "hyphae")) {
@@ -326,6 +330,9 @@ def patch_tree(tree):
         if current_mod != "hyphae-pane":
             header["content"]["mod"] = "hyphae-pane"
             changed = True
+    dedicated = find_node(tree, "hyphae-panel")
+    if dedicated and find_node(dedicated, "hyphae"):
+        return ("patched" if changed else "already_configured", None)
     panel_body = find_node(tree, "panel-body")
     if panel_body and isinstance(panel_body.get("children"), list):
         if not any(isinstance(c, dict) and c.get("id") == "hyphae" for c in panel_body["children"]):

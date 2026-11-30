@@ -13,7 +13,7 @@ import { div, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { layout, openOverlay, run, setShared } from "herdr";
 import {
-  findLayoutNode,
+  resolveHyphaeDock,
   formatPillMetrics,
   parseTerminalAddress,
   withAlpha,
@@ -23,8 +23,8 @@ export { formatPillMetrics };
 
 /**
  * Opens the Hyphae inspector for the clicked terminal:
- * - If the active layout includes a `"hyphae"` block inside `"panel-body"`, selects
- *   and reveals the right-side dock panel.
+ * - Prefers a dedicated `"hyphae-panel"` column containing `"hyphae"`.
+ * - Otherwise selects Hyphae in the legacy `"panel-body"` dock stack.
  * - Otherwise opens `hyphae-panel` as a draggable floating window overlay.
  */
 export function openHyphaeInspector({ terminal, entry }) {
@@ -38,16 +38,13 @@ export function openHyphaeInspector({ terminal, entry }) {
     at: Date.now(),
   });
 
-  const root = layout();
-  const panelBody = findLayoutNode(root, "panel-body");
-  const hasDockedHyphae = Boolean(panelBody && findLayoutNode(panelBody, "hyphae"));
-
-  if (hasDockedHyphae) {
-    const panel = findLayoutNode(root, "panel");
-    const isAlreadyShowing = panel && !panel.hidden && panelBody.active === "hyphae";
-    if (!isAlreadyShowing) {
-      run("layout.select", { stack: "panel-body", child: "hyphae" });
-      run("layout.show", { id: "panel" });
+  const dock = resolveHyphaeDock(layout());
+  if (dock) {
+    if (dock.stack && dock.stack.active !== "hyphae") {
+      run("layout.select", { stack: dock.stack.id, child: "hyphae" });
+    }
+    if (dock.panel.hidden) {
+      run("layout.show", { id: dock.panel.id });
     }
     return "dock";
   }

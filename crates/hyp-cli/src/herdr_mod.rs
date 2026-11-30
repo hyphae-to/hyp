@@ -575,6 +575,16 @@ fn patch_layout_tree(tree: &mut Value, force: bool) -> Result<PatchTreeResult, S
         }
     }
 
+    // A custom dedicated column already owns Hyphae; do not duplicate it in Files/Changes.
+    let dedicated_hyphae =
+        find_node(tree, "hyphae-panel").is_some_and(|column| find_node(column, "hyphae").is_some());
+    if dedicated_hyphae {
+        return Ok(if changed {
+            PatchTreeResult::Patched
+        } else {
+            PatchTreeResult::AlreadyConfigured
+        });
+    }
     if let Some(panel_body) = find_node_mut(tree, "panel-body") {
         if let Some(children) = panel_body.get_mut("children").and_then(Value::as_array_mut) {
             let has_hyphae = children
@@ -634,6 +644,16 @@ fn find_pane_header_content_mut(node: &mut Value) -> Option<&mut Map<String, Val
         }
     }
     None
+}
+
+fn find_node<'a>(node: &'a Value, target_id: &str) -> Option<&'a Value> {
+    if node.get("id").and_then(Value::as_str) == Some(target_id) {
+        return Some(node);
+    }
+    node.get("children")?
+        .as_array()?
+        .iter()
+        .find_map(|child| find_node(child, target_id))
 }
 
 fn find_node_mut<'a>(node: &'a mut Value, target_id: &str) -> Option<&'a mut Map<String, Value>> {
@@ -793,6 +813,40 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[test]
+    fn update_preserves_dedicated_layout_and_shortcut() {
+        for pane_mod in ["hyphae-pane", "custom-pane"] {
+            let tmp = TempDir::new().unwrap();
+            let herdr_home = setup_herdr_fixture(&tmp, "dedicated");
+            let mut layout = sample_layout(pane_mod);
+            layout["children"][0]["children"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id": "hyphae-panel", "type": "column", "hidden": false,
+                    "children": [{ "id": "wrapper", "children": [{
+                        "id": "hyphae", "type": "block", "content": { "mod": "hyphae-panel" }
+                    }]}]
+                }));
+            let layout_path = herdr_home.join("layouts/dedicated.json");
+            let original = serde_json::to_string_pretty(&layout).unwrap();
+            fs::write(&layout_path, &original).unwrap();
+            let keys = json!({ "global": { "cmd-shift-h": "layout.toggle:hyphae-panel" } });
+            fs::write(herdr_home.join("keys.json"), keys.to_string()).unwrap();
+            for _ in 0..2 {
+                let result = install_herdr_mod(tmp.path(), test_opts(&tmp)).unwrap();
+                assert_eq!(fs::read_to_string(&layout_path).unwrap(), original);
+                assert_eq!(result.keys_action, "preserved");
+                let updated_keys: Value = serde_json::from_str(
+                    &fs::read_to_string(herdr_home.join("keys.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(updated_keys, keys);
+                assert!(herdr_home.join("mods/hyphae-pane/pill.js").exists());
+            }
+        }
     }
 
     fn repo_plugins_dir() -> PathBuf {

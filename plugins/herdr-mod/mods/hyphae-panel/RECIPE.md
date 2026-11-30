@@ -24,6 +24,8 @@ Live per-pane Hyphae mesh status pills in every Herdr terminal header paired wit
 
 - **Local panes:** Watches `~/.config/hyphae/ui` (or `<stateDir>/ui` from `node.json`, with `~/.config/hyphae/state/ui` fallback) via `watchFolder` + `readTextFile("state.json")` — zero subprocess spawns and zero polling.
 - **Remote SSH spaces (`maple-relay/t4g`):** Deduplicates fetches across all panes on the same machine via `shared("hyphae.remoteCache")` and refreshes via `exec("hyp", ["inspect", "--all", "--json"], { on: machine })` every 10 s with exponential backoff up to 60 s on error.
+- **Dedicated layouts (Herdr 0.1.18):** A `hyphae-panel` column containing a descendant `hyphae` block takes precedence over the legacy dock. Pill clicks show only that column; its close button hides only that column. An optional user binding to `layout.toggle:hyphae-panel` toggles it; installers preserve existing bindings and custom layouts.
+- **Closing:** Floating `props.overlay` takes precedence. Header and close share the scoped dock ownership check; the legacy panel closes only while its Hyphae tab is active.
 - **Clicking the header pill:** Publishes `shared("hyphae.selected")`. If the active layout has a `"hyphae"` child inside `"panel-body"`, selects and opens the right dock panel (`layout.select` + `layout.show`); otherwise opens `hyphae-panel` as a floating window overlay (`key: "hyphae-inspector"`).
 - **Keyboard in `hyphae-panel`:** `1`–`4` switch tabs, `r` refreshes, `Esc` blurs the mute input or closes the overlay. `cmd-shift-h` toggles `hyphae-panel` globally from `keys.json`.
 - **Space switching:** When mounted in `panel-body`, `hyphae-panel` appends `"hyphae"` to `shared("workspace.panels")` once so shipped `mods/tabs` remembers it per space.
