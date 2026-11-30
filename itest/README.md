@@ -58,7 +58,7 @@ HYP_BIN=./target/debug/hyp HYPHAE_ITEST_USE_HOST_BINS=1 node --test itest/suites
 
 `itest:all` runs one test file at a time in separate Node processes. Independent
 files can each start heavyweight harnesses; overlapping OpenClaw gateway startups
-compete for resources on hosted macOS runners. File-level serialization preserves
+can compete for resources on hosted macOS runners. File-level serialization preserves
 the full case list and readiness deadlines, along with each test's concurrent
 sessions, multi-node topologies, burst delivery and race scenarios.
 
