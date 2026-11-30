@@ -58,3 +58,5 @@ Both hooks (`PreInvocation`/`UserPromptSubmit`, `PostToolUse`, `Stop`, etc.) and
 If an interrupt announced during Claude Code’s turn is still unread at Stop, the hook returns its metadata digest once as a continuation. Reading the message before Stop clears the handoff. Ignoring the continuation leaves the message in the inbox without forcing another turn.
 
 When Herdr interrupts Claude Code during a tool call, Claude Code can display the cancelled tool as a user rejection. A retry of `hyp_inbox` can retrieve any messages still unread after the cancellation.
+
+Claude Code can keep reporting `done` while a local settings dialog is open. Herdr can submit input into the dialog and return `started: false`. Hyphae keeps that receipt eligible for the next hook or another available delivery route. This outcome alone does not schedule another terminal send. A dialog that Claude does not report as blocked can still receive the first paste and Enter.
