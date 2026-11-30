@@ -109,6 +109,7 @@ function postLoopbackHttp(
         headers: {
           ...headers,
           "content-length": String(bodyBuf.length),
+          expect: "100-continue",
         },
       },
       (res) => {
@@ -145,7 +146,14 @@ function postLoopbackHttp(
         fail(requestError ?? new Error("Webhook request closed without a response"));
       }
     });
-    req.end(bodyBuf);
+    // Wait for the server to accept the upload. Defer the write so a final
+    // response in the same read as 100 Continue can stop the upload first.
+    req.once("continue", () => {
+      setImmediate(() => {
+        if (!settled && !responseStarted && !req.destroyed) req.end(bodyBuf);
+      });
+    });
+    req.flushHeaders();
   });
 }
 
