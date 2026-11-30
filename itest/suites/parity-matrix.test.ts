@@ -39,6 +39,8 @@ import {
   type ObservableTrace,
   type RealHarnessAdapter,
 } from "../lib/harnesses/types.ts";
+import { writeSubprocessGateFilter } from "../lib/gate-fixture.ts";
+import { TestPasskeyAdmin } from "../lib/passkey-admin.ts";
 import { HypCli } from "../lib/hyp-cli.ts";
 import {
   LlmShimServer,
@@ -51,40 +53,6 @@ import {
   type ScriptRule,
 } from "../lib/llm-shim/index.ts";
 import { withSandbox } from "../lib/sandbox.ts";
-
-/**
- * Writes a tiny deterministic JSON-RPC 2.0 NDJSON Security Gate subprocess filter
- * that quarantines any payload containing `triggerToken` and allows everything else.
- */
-function writeSubprocessGateFilter(dir: string, triggerToken: string): string {
-  const scriptPath = path.join(dir, "parity-gate-filter.mjs");
-  fs.writeFileSync(
-    scriptPath,
-    [
-      'import readline from "node:readline";',
-      "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
-      "rl.on('line', (line) => {",
-      "  const trimmed = line.trim();",
-      "  if (!trimmed) return;",
-      "  let req;",
-      "  try { req = JSON.parse(trimmed); } catch { process.exit(1); }",
-      "  const body = String(req?.params?.body ?? '');",
-      `  const flagged = body.includes(${JSON.stringify(triggerToken)});`,
-      "  const resp = {",
-      '    jsonrpc: "2.0",',
-      "    id: req.id ?? 1,",
-      "    result: flagged",
-      '      ? { decision: "quarantine", confidence: 0.99, categories: ["prompt_injection"], reason: "parity_gate_trigger" }',
-      '      : { decision: "allow", confidence: 0.99, categories: [], reason: "clean" },',
-      "  };",
-      "  process.stdout.write(JSON.stringify(resp) + '\\n');",
-      "  process.exit(0);",
-      "});",
-    ].join("\n") + "\n",
-    { mode: 0o700 },
-  );
-  return scriptPath;
-}
 
 function countMarkerDeliveriesInRole(
   shim: LlmShimServer,
@@ -526,24 +494,15 @@ async function runParityMatrixForAdapter(adapter: RealHarnessAdapter): Promise<O
     });
 
     try {
-      // Configure signed Local Security Gate subprocess filter (`hyp gate init ... --lock` via real PTY live-reloads daemon!)
+      // Enroll through the real browser callback; every policy mutation needs a fresh signed approval.
+      const admin = await TestPasskeyAdmin.enroll(hyp);
       const filterScript = writeSubprocessGateFilter(sandbox.paths.binDir, p6Trigger);
-      const gateInitRes = await hyp.gateInitPty([
-        "--adapter",
-        "subprocess",
-        "--id",
-        "parity-guard",
-        "--command",
-        process.execPath,
-        "--arg",
-        filterScript,
-        "--lock",
-      ]);
-      assert.equal(
-        gateInitRes.exitCode,
-        0,
-        `hyp gate init (PTY) failed (exit=${gateInitRes.exitCode}):\n${gateInitRes.output}`,
-      );
+      const gateInitRes = await admin.approve([
+        "gate", "init", "--adapter", "subprocess", "--id", "parity-guard",
+        "--command", process.execPath, "--arg", filterScript,
+      ], "gate.apply");
+      assert.equal(gateInitRes.data.approved, true);
+      assert.equal(gateInitRes.data.authorityKid, admin.kid);
 
       // Enroll Session A (`@alpha`) and Session B (`@beta`) on the SAME `hyp daemon`!
       const alpha: AdapterSessionHandle = await runtime.enrollSession({
@@ -767,9 +726,10 @@ async function runParityMatrixForAdapter(adapter: RealHarnessAdapter): Promise<O
           false,
           "hyp gate review --json MUST NEVER emit quarantined body text!",
         );
-        const items: any[] =
+        const items: { receipt: string; reason?: string }[] =
           rev.json?.data?.items ?? rev.json?.data?.quarantined ?? rev.json?.items ?? [];
         if (items.length > 0 && typeof items[0]?.receipt === "string") {
+          assert.equal(items[0].reason, "parity_gate_trigger", "quarantine must come from filter verdict");
           quarantineReceipt = items[0].receipt;
           return true;
         }
@@ -793,6 +753,10 @@ async function runParityMatrixForAdapter(adapter: RealHarnessAdapter): Promise<O
         "Non-TTY `hyp inbox approve` MUST fail closed!",
       );
 
+      assert.equal(quarantinedLeakedToLlm, false, "P6 payload leaked before approval");
+      assert.equal(hasAnyOccurrenceInRole(shim, betaRole, p6Trigger, betaTag), false);
+      assert.equal(nonTtyApprove.json?.error?.code, "INTERACTIVE_TTY_REQUIRED");
+
       // Real human PTY approval!
       const ptyApprove = await hyp.approveQuarantinedPty(quarantineReceipt);
       assert.equal(
@@ -803,8 +767,9 @@ async function runParityMatrixForAdapter(adapter: RealHarnessAdapter): Promise<O
 
       // Verify immutable `gate_audit` log recorded both quarantine and human approval!
       const logRes = await hyp.gate(["log"]);
-      const logText = JSON.stringify(logRes.json ?? logRes.stdout);
-      assert.ok(logText.includes("quarantine") || logText.includes("quarantined"), `gate log missing quarantine row: ${logText}`);
+      const entries: { receiptId: string; decision: string; stage: string; reviewer?: string; reason?: string }[] = logRes.json.data.entries;
+      assert.ok(entries.some((entry) => entry.receiptId === quarantineReceipt && entry.decision === "quarantine" && entry.reason === "parity_gate_trigger"));
+      assert.ok(entries.some((entry) => entry.receiptId === quarantineReceipt && entry.stage === "human_review" && entry.decision === "allow" && entry.reviewer === "itest-human"));
 
       // Deliver approved item -> must reach LLM once!
       await runtime.deliverPending(alpha, { prompt: `${alpha.tag} PULL_INBOX_IF_NEEDED P6_POST_APPROVE` });

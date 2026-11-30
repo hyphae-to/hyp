@@ -68,6 +68,7 @@ export interface TrackedProcess {
   pgid: number;
   child: ChildProcess;
   logPath: string;
+  persistOutput: boolean;
   stdout: string;
   stderr: string;
   exited: boolean;
@@ -343,14 +344,14 @@ export class ProcessReaper {
     label: string,
     command: string,
     args: string[],
-    options: SpawnOptions & { logFileName?: string } = {},
+    options: SpawnOptions & { logFileName?: string; persistOutput?: boolean } = {},
   ): TrackedProcess {
     const id = this.nextId++;
     const safeLabel = label.replace(/[^a-zA-Z0-9._-]/g, "_");
     const logPath = path.join(this.logsDir, options.logFileName || `${safeLabel}-${id}.log`);
-    const logStream = fs.createWriteStream(logPath, { flags: "a" });
+    const logStream = options.persistOutput === false ? null : fs.createWriteStream(logPath, { flags: "a" });
 
-    const { logFileName: _unused, ...spawnOpts } = options;
+    const { logFileName: _unused, persistOutput = true, ...spawnOpts } = options;
     const child = spawn(command, args, {
       ...spawnOpts,
       detached: process.platform !== "win32",
@@ -372,6 +373,7 @@ export class ProcessReaper {
       pgid: pid,
       child,
       logPath,
+      persistOutput,
       stdout: "",
       stderr: "",
       exited: false,
@@ -390,7 +392,7 @@ export class ProcessReaper {
       const text = buf.toString("utf8");
       tracked.stdout = appendMem(tracked.stdout, text);
       try {
-        logStream.write(text);
+        logStream?.write(text);
       } catch {
         // stream closed
       }
@@ -399,7 +401,7 @@ export class ProcessReaper {
       const text = buf.toString("utf8");
       tracked.stderr = appendMem(tracked.stderr, text);
       try {
-        logStream.write(text);
+        logStream?.write(text);
       } catch {
         // stream closed
       }
@@ -411,7 +413,7 @@ export class ProcessReaper {
       tracked.exitCode = code;
       tracked.signal = signal;
       try {
-        logStream.end();
+        logStream?.end();
       } catch {
         // ignore
       }
@@ -636,6 +638,7 @@ export class Sandbox {
     // Consolidate process logs (`daemon.log`, `gateway.log`, `harness-stdout.log`).
     const harnessChunks: string[] = [];
     for (const proc of this.reaper.list()) {
+      if (!proc.persistOutput) continue;
       let body = "";
       try {
         if (fs.existsSync(proc.logPath)) {

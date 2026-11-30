@@ -509,23 +509,6 @@ export class HypCli {
     );
   }
 
-  /**
-   * Executes human-CLI-only `hyp gate init ...` inside a real POSIX PTY and confirms
-   * any interactive `[y/N]` prompt cleanly.
-   */
-  async gateInitPty(
-    subArgs: string[],
-    options: { timeoutMs?: number } = {},
-  ): Promise<{ exitCode: number | null; output: string }> {
-    const args = ["gate", "init", ...subArgs, "--state-dir", this.sandbox.paths.hyphaeStateDir];
-    return runInteractivePtyCommand(this.sandbox, "hyp-gate-init", this.bin, args, {
-      env: this.sandbox.env,
-      promptPattern: /\[y\/N\]|confirm|proceed|lock/i,
-      inputOnMatch: "y\n",
-      timeoutMs: options.timeoutMs ?? 15_000,
-    });
-  }
-
   async inboxCli(subArgs: string[], options: { allowFailure?: boolean } = {}): Promise<ExecResult> {
     return this.exec(
       ["inbox", ...subArgs, "--state-dir", this.sandbox.paths.hyphaeStateDir, "--json"],
