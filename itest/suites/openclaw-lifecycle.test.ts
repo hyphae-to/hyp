@@ -79,3 +79,44 @@ test("OpenClaw boot admission: foreign-ready collision", { timeout: 10_000 }, as
     }
   });
 });
+
+// Advance only the deadline clock after a real HTTP503 response: exercise the
+// default cold-start budget without spending 30s in a synthetic slow startup.
+for (const scenario of ["retry", "starting"] as const) {
+  test(`OpenClaw macOS default boot budget: ${scenario}`, { timeout: 10_000, skip: process.platform !== "darwin" }, async (t) => {
+    await withSandbox(`openclaw-boot-budget-${scenario}`, async (sandbox) => {
+      const attempts = path.join(sandbox.paths.rootDir, "probes.log");
+      sandbox.env.ITEST_GATEWAY_SCENARIO = scenario;
+      sandbox.env.ITEST_GATEWAY_ATTEMPTS = attempts;
+      const hyp = new HypCli(sandbox);
+      const shim = await LlmShimServer.start({ sandbox });
+      const oc = await OpenClawHarness.create({ sandbox, hyp, shim, openclawBin: fixture });
+      const now = Date.now.bind(Date);
+      const fetchProbe = globalThis.fetch;
+      let elapsed = 0;
+      t.mock.method(Date, "now", () => now() + elapsed);
+      t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+        const response = await fetchProbe(...args);
+        if (response.status === 503) elapsed = scenario === "retry" ? 30_000 : 60_000;
+        return response;
+      });
+      try {
+        if (scenario === "retry") {
+          const proc = await oc.startGateway();
+          assert.equal(proc.exited, false);
+          assert.match(proc.stdout, /\[gateway\] ready/);
+          assert.equal(elapsed, 30_000, "must cross the old startup deadline before readiness");
+        } else {
+          await assert.rejects(oc.startGateway(), /within 60000ms: HTTP 503/);
+        }
+        const paths = fs.readFileSync(attempts, "utf8").trim().split("\n");
+        if (scenario === "retry") assert.ok(paths.length >= 2);
+        assert.deepEqual([...new Set(paths)], ["/readyz"]);
+      } finally {
+        t.mock.restoreAll();
+        await oc.stopGateway();
+        await shim.close();
+      }
+    });
+  });
+}
