@@ -121,7 +121,7 @@ test("Webhook emitter rejects resets and truncated responses, but preserves earl
 
 // These receivers exercise HTTP negotiation contracts independently of the plugin:
 // ignoring Expect must make progress, a late 100 must not resend, and a final
-// response during fallback upload must still win over write-side errors.
+// complete response during fallback upload must remain observable.
 test("Webhook emitter falls back on the original request when Expect is ignored", async (t) => {
   for (const scenario of ["ignored-expect", "late-continue", "final-during-upload"] as const) {
     await t.test(scenario, { timeout: 2_000 }, async (t) => {
@@ -138,7 +138,11 @@ test("Webhook emitter falls back on the original request when Expect is ignored"
           // guess is needed to make this Continue late.
           if (scenario !== "ignored-expect") res.writeContinue();
           if (scenario === "final-during-upload") {
-            res.writeHead(413, { "content-type": "application/json", connection: "close" });
+            assert.equal(req.complete, false, "final response must start during upload");
+            // Keep reading the request and leave the transport open: closing with
+            // unread bytes can reset TCP before the client receives the response.
+            // res.end() alone does not establish a complete response at the client.
+            res.writeHead(413, { "content-type": "application/json", connection: "keep-alive" });
             res.end('{"error":"payload_too_large"}');
           }
         });
