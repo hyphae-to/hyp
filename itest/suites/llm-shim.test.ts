@@ -6,8 +6,11 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import test from "node:test";
+import { closeHttpServer } from "../lib/mocks/helpers.ts";
+import { sendAlertmanagerWebhook } from "../lib/mocks/webhook-prom.ts";
 import {
   HostCanary,
   withSandbox,
@@ -34,6 +37,40 @@ function isPidAlive(pid: number): boolean {
     return false;
   }
 }
+
+test("Webhook emitter rejects resets and truncated responses, but preserves early 413 responses", async (t) => {
+  for (const scenario of ["reset", "truncated", "early-413"] as const) {
+    await t.test(scenario, { timeout: 2_000 }, async (t) => {
+      const server = http.createServer((req, res) => {
+        if (scenario === "reset") {
+          req.socket.destroy();
+        } else if (scenario === "truncated") {
+          res.writeHead(200, { "content-length": "100" });
+          res.write("partial", () => res.socket?.end());
+        } else {
+          res.writeHead(413, { "content-type": "application/json", connection: "close" });
+          res.end('{"error":"payload_too_large"}');
+        }
+      });
+      t.after(() => closeHttpServer(server));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      assert.ok(address && typeof address === "object");
+      const result = sendAlertmanagerWebhook(`http://127.0.0.1:${address.port}/alerts`, {
+        rawOverride: "A".repeat(1_100_000),
+      });
+      if (scenario === "early-413") {
+        assert.deepEqual(await result, {
+          status: 413,
+          json: { error: "payload_too_large" },
+          text: '{"error":"payload_too_large"}',
+        });
+      } else {
+        await assert.rejects(result, /socket hang up|ECONNRESET|EPIPE|aborted/i);
+      }
+    });
+  }
+});
 
 test("Sandbox B5: strips poisoned ambient harness & LLM env vars and enforces short socket path", async () => {
   const poisonedEnv: Record<string, string> = {

@@ -92,6 +92,13 @@ function postLoopbackHttp(
     const parsed = new URL(url);
     const bodyBuf = Buffer.from(raw, "utf8");
     let settled = false;
+    let responseStarted = false;
+    let requestError: Error | undefined;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const req = http.request(
       {
         protocol: parsed.protocol,
@@ -105,7 +112,10 @@ function postLoopbackHttp(
         },
       },
       (res) => {
+        responseStarted = true;
         const chunks: Buffer[] = [];
+        res.on("error", fail);
+        res.on("aborted", () => fail(new Error("Webhook response aborted")));
         res.on("data", (c: Buffer) => chunks.push(c));
         res.on("end", () => {
           if (settled) return;
@@ -122,14 +132,17 @@ function postLoopbackHttp(
       },
     );
     req.on("error", (err: NodeJS.ErrnoException) => {
-      // Ignore write-side EPIPE/ECONNRESET when server rejects an oversized body with 413
-      // before draining the full request stream; the response listener will resolve cleanly.
+      requestError = err;
+      // An early 413 can race a write-side error while the upload is still active.
+      // Let an existing response finish, but reject at request close if none arrived.
       if (err.code === "EPIPE" || err.code === "ECONNRESET") {
         return;
       }
-      if (!settled) {
-        settled = true;
-        reject(err);
+      fail(err);
+    });
+    req.on("close", () => {
+      if (!responseStarted) {
+        fail(requestError ?? new Error("Webhook request closed without a response"));
       }
     });
     req.end(bodyBuf);
