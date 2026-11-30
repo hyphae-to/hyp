@@ -56,6 +56,12 @@ HYP_BIN=./target/debug/hyp HYPHAE_ITEST_USE_HOST_BINS=1 node --test itest/suites
 
 ## Suite Overview (Phases 1–4)
 
+`itest:all` runs one test file at a time in separate Node processes. Independent
+files can each start heavyweight harnesses; overlapping OpenClaw gateway startups
+can compete for resources on hosted macOS runners. File-level serialization preserves
+the full case list and readiness deadlines, along with each test's concurrent
+sessions, multi-node topologies, burst delivery and race scenarios.
+
 ### Phase 1 & 2: Real Coding Harnesses & Cross-Harness Differential Parity (P1–P8)
 - `openclaw.test.ts`, `claude.test.ts`, `codex.test.ts`, `herdr-orchestrator.test.ts`, `opencode.test.ts`, `gemini.test.ts`
 - `parity-matrix.test.ts`: drives identical **P1–P8** scenarios across every available real headless harness via `RealHarnessAdapter` (`itest/lib/harnesses/types.ts`) and compares normalized `ObservableTrace` outputs differentially.

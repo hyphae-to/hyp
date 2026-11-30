@@ -334,11 +334,14 @@ export function startWebhookServer({ prefix, name, defaultPort, defaultPath, max
 }
 
 // A null body exceeds the limit. An undefined body was interrupted.
-export async function readWebhookBody(req, maxBytes) {
+export async function readWebhookBody(req, maxBytes, acceptBody) {
   const contentLength = Number(req.headers["content-length"]);
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     return null;
   }
+  // checkContinue dispatches through the normal handler. Only invite an upload
+  // after its route/auth preflight and the declared size check have accepted it.
+  acceptBody?.();
   const chunks = [];
   let bytes = 0;
   try {

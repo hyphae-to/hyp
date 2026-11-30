@@ -109,22 +109,34 @@ if (!target || !hello.targets.includes(target)) {
   throw new Error(`Target '${target}' not in configured targets: ${hello.targets.join(", ")}`);
 }
 
-async function handleRequest(req, res) {
+async function handleRequest(req, res, expectContinue = false) {
   if (answerWebhookReadiness(req, res, expectedPath, secret && isLoopbackHost(host))) return;
   if (req.method !== "POST" || (req.url ?? "").split("?")[0] !== expectedPath) {
     res.writeHead(404).end();
-    return;
-  }
-  const raw = await readWebhookBody(req, maxBodyBytes);
-  if (raw === undefined) return;
-  if (raw === null) {
-    res.writeHead(413, { connection: "close" }).end('{"error":"too_large"}');
     return;
   }
   const rawTsHeader =
     typeof req.headers["x-webhook-timestamp"] === "string"
       ? req.headers["x-webhook-timestamp"].trim()
       : "";
+  if (expectContinue && req.headers["x-webhook-timestamp"] !== undefined) {
+    const tsMs = parseWebhookTimestampMs(rawTsHeader);
+    if (tsMs === null || Math.abs(Date.now() - tsMs) > REPLAY_WINDOW_MS) {
+      res.writeHead(401, { "content-type": "application/json", connection: "close" }).end('{"error":"timestamp_out_of_window"}');
+      return;
+    }
+  }
+  if (expectContinue && secret && !/^sha256=[a-f0-9]{64}$/i.test(String(req.headers[signatureHeader] ?? "").trim())) {
+    res.writeHead(401, { "content-type": "application/json", connection: "close" }).end('{"error":"bad_signature"}');
+    return;
+  }
+  const raw = await readWebhookBody(req, maxBodyBytes, expectContinue ? () => res.writeContinue() : undefined);
+  if (raw === undefined) return;
+  if (raw === null) {
+    res.writeHead(413, { connection: "close" }).end('{"error":"too_large"}');
+    return;
+  }
+  // The body may take long enough to expire a timestamp accepted at preflight.
   if (req.headers["x-webhook-timestamp"] !== undefined) {
     const tsMs = parseWebhookTimestampMs(rawTsHeader);
     if (tsMs === null || Math.abs(Date.now() - tsMs) > REPLAY_WINDOW_MS) {
@@ -195,13 +207,17 @@ async function handleRequest(req, res) {
   }
 }
 
-const server = createServer((req, res) => {
-  handleRequest(req, res).catch(() => {
+const dispatchRequest = (req, res, expectContinue = false) => {
+  handleRequest(req, res, expectContinue).catch(() => {
     if (res.destroyed || res.writableEnded) return;
     if (res.headersSent) res.destroy();
     else res.writeHead(400, { "content-type": "application/json" }).end('{"error":"invalid_request"}');
   });
-});
+};
+
+const server = createServer(dispatchRequest);
+// Suppress Node's automatic 100: the same route/auth/body preflight must run first.
+server.on("checkContinue", (req, res) => dispatchRequest(req, res, true));
 
 server.listen(port, host, () => {
   const bound = server.address();
