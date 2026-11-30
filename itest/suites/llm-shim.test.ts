@@ -119,6 +119,68 @@ test("Webhook emitter rejects resets and truncated responses, but preserves earl
   }
 });
 
+// These receivers exercise HTTP negotiation contracts independently of the plugin:
+// ignoring Expect must make progress, a late 100 must not resend, and a final
+// response during fallback upload must still win over write-side errors.
+test("Webhook emitter falls back on the original request when Expect is ignored", async (t) => {
+  for (const scenario of ["ignored-expect", "late-continue", "final-during-upload"] as const) {
+    await t.test(scenario, { timeout: 2_000 }, async (t) => {
+      let requests = 0;
+      let connections = 0;
+      const server = http.createServer();
+      server.on("connection", () => connections++);
+      server.on("checkContinue", (req, res) => {
+        requests++;
+        assert.equal(req.headers.expect, "100-continue");
+        const chunks: Buffer[] = [];
+        req.once("data", () => {
+          // Observing body bytes proves fallback has already started; no timing
+          // guess is needed to make this Continue late.
+          if (scenario !== "ignored-expect") res.writeContinue();
+          if (scenario === "final-during-upload") {
+            res.writeHead(413, { "content-type": "application/json", connection: "close" });
+            res.end('{"error":"payload_too_large"}');
+          }
+        });
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          if (scenario === "final-during-upload") return;
+          const body = Buffer.concat(chunks);
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({
+            bytes: body.length,
+            signature: req.headers["x-webhook-signature-256"],
+            digest: crypto.createHash("sha256").update(body).digest("hex"),
+          }));
+        });
+      });
+      t.after(() => closeHttpServer(server));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      assert.ok(address && typeof address === "object");
+      const raw = "é".repeat(550_000);
+      const result = await sendGenericWebhook(`http://127.0.0.1:${address.port}/generic`, {
+        rawOverride: raw,
+        secret: "itest-only-secret",
+      });
+      if (scenario === "final-during-upload") {
+        assert.equal(result.status, 413);
+        assert.deepEqual(result.json, { error: "payload_too_large" });
+        assert.equal(result.text, '{"error":"payload_too_large"}');
+      } else {
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.json, {
+          bytes: Buffer.byteLength(raw),
+          signature: `sha256=${crypto.createHmac("sha256", "itest-only-secret").update(raw).digest("hex")}`,
+          digest: crypto.createHash("sha256").update(raw).digest("hex"),
+        });
+      }
+      assert.equal(requests, 1, "fallback must use the original request, never retry");
+      assert.equal(connections, 1, "fallback must use the original connection");
+    });
+  }
+});
+
 test("Sandbox B5: strips poisoned ambient harness & LLM env vars and enforces short socket path", async () => {
   const poisonedEnv: Record<string, string> = {
     USER: "tester",
