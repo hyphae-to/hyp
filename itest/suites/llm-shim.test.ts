@@ -5,12 +5,13 @@
  */
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { closeHttpServer } from "../lib/mocks/helpers.ts";
-import { sendAlertmanagerWebhook } from "../lib/mocks/webhook-prom.ts";
+import { sendAlertmanagerWebhook, sendGenericWebhook } from "../lib/mocks/webhook-prom.ts";
 import {
   HostCanary,
   withSandbox,
@@ -39,19 +40,46 @@ function isPidAlive(pid: number): boolean {
 }
 
 test("Webhook emitter rejects resets and truncated responses, but preserves early 413 responses", async (t) => {
-  for (const scenario of ["reset", "truncated", "early-413"] as const) {
+  for (const scenario of [
+    "reset",
+    "truncated",
+    "truncated-413",
+    "early-413",
+    "reject-before-continue",
+    "accepted-body",
+  ] as const) {
     await t.test(scenario, { timeout: 2_000 }, async (t) => {
       const server = http.createServer((req, res) => {
         if (scenario === "reset") {
           req.socket.destroy();
-        } else if (scenario === "truncated") {
-          res.writeHead(200, { "content-length": "100" });
+        } else if (scenario === "truncated" || scenario === "truncated-413") {
+          res.writeHead(scenario === "truncated" ? 200 : 413, { "content-length": "100" });
           res.write("partial", () => res.socket?.end());
+        } else if (scenario === "accepted-body") {
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            const body = Buffer.concat(chunks);
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({
+              bytes: body.length,
+              signature: req.headers["x-webhook-signature-256"],
+              digest: crypto.createHash("sha256").update(body).digest("hex"),
+            }));
+          });
         } else {
           res.writeHead(413, { "content-type": "application/json", connection: "close" });
           res.end('{"error":"payload_too_large"}');
         }
       });
+      // Exercise a final response without 100 Continue as well as Node's default
+      // automatic 100 followed immediately by a final response in the handler.
+      if (scenario === "reject-before-continue") {
+        server.on("checkContinue", (_req, res) => {
+          res.writeHead(413, { "content-type": "application/json", connection: "close" });
+          res.end('{"error":"payload_too_large"}');
+        });
+      }
       t.after(() => closeHttpServer(server));
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address();
@@ -59,15 +87,100 @@ test("Webhook emitter rejects resets and truncated responses, but preserves earl
       const result = sendAlertmanagerWebhook(`http://127.0.0.1:${address.port}/alerts`, {
         rawOverride: "A".repeat(1_100_000),
       });
-      if (scenario === "early-413") {
+      if (scenario === "early-413" || scenario === "reject-before-continue") {
         assert.deepEqual(await result, {
           status: 413,
           json: { error: "payload_too_large" },
           text: '{"error":"payload_too_large"}',
         });
+      } else if (scenario === "accepted-body") {
+        const expectedBody = "A".repeat(1_100_000);
+        const expectedDigest = crypto.createHash("sha256").update(expectedBody).digest("hex");
+        const accepted = await result;
+        assert.equal(accepted.status, 200);
+        assert.deepEqual(accepted.json, {
+          bytes: Buffer.byteLength(expectedBody),
+          digest: expectedDigest,
+        });
+        const signed = await sendGenericWebhook(`http://127.0.0.1:${address.port}/generic`, {
+          rawOverride: expectedBody,
+          secret: "itest-only-secret",
+        });
+        assert.equal(signed.status, 200);
+        assert.deepEqual(signed.json, {
+          bytes: Buffer.byteLength(expectedBody),
+          signature: `sha256=${crypto.createHmac("sha256", "itest-only-secret").update(expectedBody).digest("hex")}`,
+          digest: expectedDigest,
+        });
       } else {
         await assert.rejects(result, /socket hang up|ECONNRESET|EPIPE|aborted/i);
       }
+    });
+  }
+});
+
+// These receivers exercise HTTP negotiation contracts independently of the plugin:
+// ignoring Expect must make progress, a late 100 must not resend, and a final
+// complete response during fallback upload must remain observable.
+test("Webhook emitter falls back on the original request when Expect is ignored", async (t) => {
+  for (const scenario of ["ignored-expect", "late-continue", "final-during-upload"] as const) {
+    await t.test(scenario, { timeout: 2_000 }, async (t) => {
+      let requests = 0;
+      let connections = 0;
+      const server = http.createServer();
+      server.on("connection", () => connections++);
+      server.on("checkContinue", (req, res) => {
+        requests++;
+        assert.equal(req.headers.expect, "100-continue");
+        const chunks: Buffer[] = [];
+        req.once("data", () => {
+          // Observing body bytes proves fallback has already started; no timing
+          // guess is needed to make this Continue late.
+          if (scenario !== "ignored-expect") res.writeContinue();
+          if (scenario === "final-during-upload") {
+            assert.equal(req.complete, false, "final response must start during upload");
+            // Keep reading the request and leave the transport open: closing with
+            // unread bytes can reset TCP before the client receives the response.
+            // res.end() alone does not establish a complete response at the client.
+            res.writeHead(413, { "content-type": "application/json", connection: "keep-alive" });
+            res.end('{"error":"payload_too_large"}');
+          }
+        });
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          if (scenario === "final-during-upload") return;
+          const body = Buffer.concat(chunks);
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({
+            bytes: body.length,
+            signature: req.headers["x-webhook-signature-256"],
+            digest: crypto.createHash("sha256").update(body).digest("hex"),
+          }));
+        });
+      });
+      t.after(() => closeHttpServer(server));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      assert.ok(address && typeof address === "object");
+      const raw = "é".repeat(550_000);
+      const result = await sendGenericWebhook(`http://127.0.0.1:${address.port}/generic`, {
+        rawOverride: raw,
+        secret: "itest-only-secret",
+      });
+      if (scenario === "final-during-upload") {
+        assert.equal(result.status, 413);
+        assert.deepEqual(result.json, { error: "payload_too_large" });
+        assert.equal(result.text, '{"error":"payload_too_large"}');
+      } else {
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.json, {
+          bytes: Buffer.byteLength(raw),
+          signature: `sha256=${crypto.createHmac("sha256", "itest-only-secret").update(raw).digest("hex")}`,
+          digest: crypto.createHash("sha256").update(raw).digest("hex"),
+        });
+      }
+      assert.equal(requests, 1, "fallback must use the original request, never retry");
+      assert.equal(connections, 1, "fallback must use the original connection");
     });
   }
 });

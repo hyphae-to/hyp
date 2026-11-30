@@ -94,7 +94,14 @@ function postLoopbackHttp(
     let settled = false;
     let responseStarted = false;
     let requestError: Error | undefined;
+    let bodySent = false;
+    let continueTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearContinueWait = () => {
+      clearTimeout(continueTimer);
+      continueTimer = undefined;
+    };
     const fail = (err: Error) => {
+      clearContinueWait();
       if (settled) return;
       settled = true;
       reject(err);
@@ -109,10 +116,12 @@ function postLoopbackHttp(
         headers: {
           ...headers,
           "content-length": String(bodyBuf.length),
+          expect: "100-continue",
         },
       },
       (res) => {
         responseStarted = true;
+        clearContinueWait();
         const chunks: Buffer[] = [];
         res.on("error", fail);
         res.on("aborted", () => fail(new Error("Webhook response aborted")));
@@ -133,6 +142,7 @@ function postLoopbackHttp(
     );
     req.on("error", (err: NodeJS.ErrnoException) => {
       requestError = err;
+      clearContinueWait();
       // An early 413 can race a write-side error while the upload is still active.
       // Let an existing response finish, but reject at request close if none arrived.
       if (err.code === "EPIPE" || err.code === "ECONNRESET") {
@@ -141,11 +151,27 @@ function postLoopbackHttp(
       fail(err);
     });
     req.on("close", () => {
+      clearContinueWait();
       if (!responseStarted) {
         fail(requestError ?? new Error("Webhook request closed without a response"));
       }
     });
-    req.end(bodyBuf);
+    const sendBody = () => {
+      clearContinueWait();
+      if (bodySent || settled || responseStarted || requestError || req.destroyed) return;
+      bodySent = true;
+      req.end(bodyBuf);
+    };
+    // Give an early final response a chance to stop the upload, but bound the
+    // wait: receivers may ignore Expect and wait for the body. Both paths send
+    // once on this request, so a late 100 Continue cannot duplicate the upload.
+    continueTimer = setTimeout(sendBody, 100);
+    req.once("continue", () => {
+      clearContinueWait();
+      // A final response may follow 100 Continue in the same read.
+      setImmediate(sendBody);
+    });
+    req.flushHeaders();
   });
 }
 
