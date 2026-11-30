@@ -1299,6 +1299,83 @@ function slackEvent(user, channel, ts, type = "message") {
   return { type, user, channel, ts, text: ts, channel_type: channel.startsWith("D") ? "im" : "channel" };
 }
 
+test("Slack file shares project only metadata, tolerate missing files, and preserve normal messages", async () => {
+  const slack = await startSlackFixture({ SLACK_ALLOWED_USERS: "UALICE" });
+  const files = [
+    { id: "FONE", name: "report.pdf", mimetype: "application/pdf", size: 123,
+      url_private: "https://files.invalid/private", permalink: "https://files.invalid/link", title: "RAW TITLE",
+      user: "RAW USER", preview: { text: "RAW PREVIEW" } },
+    { id: "FTWO", name: "empty.txt", mimetype: "text/plain", size: 0, url_private_download: "https://files.invalid/download" },
+  ];
+  const share = (ts, extra = {}) => ({ ...slackEvent("UALICE", "DPRIVATE", ts), subtype: "file_share", ...extra });
+  slack.deliver(
+    share("30.1", { text: "", files }),
+    share("30.2"), share("30.3", { files: [] }), share("30.4", { files: null }),
+    share("30.5", { files: { id: "NOTARRAY" } }),
+    share("30.6", { files: [null, false, "bad", [], {}, { id: "FPARTIAL" },
+      { id: { raw: "nested" }, name: ["bad"], mimetype: false, size: -1 },
+      { name: "partial.txt", size: "123" }, { name: "fraction.txt", size: 1.5 }] }),
+    { ...slackEvent("UALICE", "DPRIVATE", "30.7"), files },
+  );
+  await until(() => slack.events.length === 7, "file shares and ordinary message");
+  assert.deepEqual(slack.events[0].data.files, [
+    { id: "FONE", name: "report.pdf", mimetype: "application/pdf", size: 123 },
+    { id: "FTWO", name: "empty.txt", mimetype: "text/plain", size: 0 },
+  ]);
+  assert.equal(slack.events[0].data.text, "");
+  for (const event of slack.events.slice(1, 5)) assert.deepEqual(event.data.files, []);
+  assert.deepEqual(slack.events[5].data.files, [{ id: "FPARTIAL" }, { name: "partial.txt" }, { name: "fraction.txt" }]);
+  assert.deepEqual(slack.events[6].data, {
+    user: "UALICE", channel: "DPRIVATE", channel_type: "dm", via: "dm", ts: "30.7", thread_ts: null, text: "30.7",
+  });
+  assert.doesNotMatch(JSON.stringify(slack.events), /files\.invalid|RAW|url_private|permalink/);
+});
+
+test("Slack file shares retain sender, channel and followed-thread admission", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hyp-slack-files-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "allowlist.json");
+  writeFileSync(file, JSON.stringify({ owner: { id: "UALICE", name: "Alice" }, allowed: [], channels: ["COPS", "CWATCH"] }));
+  const slack = await startSlackFixture({ HYPHAE_STATE_DIR: dir, SLACK_ALLOWLIST_FILE: file,
+    SLACK_ALLOWED_USERS: "UALICE", SLACK_ALLOWED_CHANNELS: "COPS,CWATCH", SLACK_TOP_LEVEL_CHANNELS: "CWATCH,CDENIED" });
+  await slack.post({ channel: "COPS", text: "follow this thread" });
+  const share = (ts, extra = {}) => ({ ...slackEvent("UALICE", "COPS", ts), subtype: "file_share",
+    files: [{ id: "FFILE", name: "hello.txt", mimetype: "text/plain", size: 5 }], ...extra });
+  slack.deliver(share("31.1", { user: "UDENIED", channel: "DPRIVATE" }),
+    share("31.2", { channel: "CDENIED", type: "app_mention" }),
+    share("31.3"), share("31.4", { thread_ts: "88.01" }),
+    share("31.5", { thread_ts: "99.01" }), share("31.6", { channel: "CWATCH" }),
+    share("31.7", { type: "app_mention", text: "<@UBOT> attached" }),
+    share("31.8", { channel: "DPRIVATE" }));
+  await until(() => slack.events.length === 4 && slack.history.length === 1, "file share admission rules");
+  assert.deepEqual(slack.events.map(({ data }) => [data.ts, data.via]).sort(), [
+    ["31.5", "thread"], ["31.6", "channel"], ["31.7", "mention"], ["31.8", "dm"],
+  ]);
+  for (const { data } of slack.events) {
+    assert.deepEqual(data.files, [{ id: "FFILE", name: "hello.txt", mimetype: "text/plain", size: 5 }]);
+    assert.equal(data.role, "owner");
+    assert.equal(data.from_name, "Alice");
+  }
+  assert.equal(slack.events.find(({ data }) => data.ts === "31.7").data.text, "attached");
+});
+
+test("Slack file metadata uses opt-in redaction before publication", async () => {
+  const secret = "ghp_" + "0".repeat(36);
+  for (const enabled of ["1", "0"]) {
+    const slack = await startSlackFixture({ SLACK_ALLOWED_USERS: "UALICE", SLACK_REDACT: enabled });
+    slack.deliver({ ...slackEvent("UALICE", "DPRIVATE", "32.1"), subtype: "file_share", text: "attachment",
+      files: [{ id: secret, name: `${secret}.txt`, mimetype: `text/${secret}`, size: 42,
+        url_private: "https://files.invalid/private" }, { id: "FCLEAN", name: "clean.txt" }] });
+    await until(() => slack.events.length === 1, "file metadata redaction");
+    const data = slack.events[0].data;
+    const value = enabled === "1" ? "[REDACTED]" : secret;
+    assert.deepEqual(data.files, [{ id: value, name: `${value}.txt`, mimetype: `text/${value}`, size: 42 },
+      { id: "FCLEAN", name: "clean.txt" }]);
+    assert.equal(data.secret_removed, enabled === "1" ? true : undefined);
+    if (enabled === "1") assert.ok(!JSON.stringify([slack.events, slack.stderr()]).includes(secret));
+  }
+});
+
 test("Slack records an external bot choice before forwarding, then retries the pending publish", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hyp-slack-action-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));

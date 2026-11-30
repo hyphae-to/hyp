@@ -392,6 +392,15 @@ function admittedSender(user, channel, isDm, allowlist) {
     (!allowedUsers || allowedUsers.has(user)) && (!allowedChannels || allowedChannels.has(channel));
 }
 
+function fileMetadata(files) {
+  if (!Array.isArray(files)) return [];
+  return files.filter((file) => file && typeof file === "object" && !Array.isArray(file)).map((file) => ({
+    ...Object.fromEntries(["id", "name", "mimetype"]
+      .filter((key) => typeof file[key] === "string").map((key) => [key, file[key]])),
+    ...(Number.isSafeInteger(file.size) && file.size >= 0 ? { size: file.size } : {}),
+  })).filter((file) => Object.keys(file).length > 0);
+}
+
 let state;
 function slackState() {
   if (!state) {
@@ -497,6 +506,7 @@ async function handleEnvelope(envelope) {
       ts,
       thread_ts: ev.thread_ts ?? null,
       text,
+      ...(ev.subtype === "file_share" ? { files: fileMetadata(ev.files) } : {}),
     }),
   };
   event.data.text = event.data.text.slice(0, 4000);
