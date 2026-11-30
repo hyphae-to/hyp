@@ -279,31 +279,34 @@ export class OpenClawHarness {
           `openclaw gateway exited prematurely (code=${this.gatewayProc.exitCode}):\nSTDOUT:\n${this.gatewayProc.stdout}\nSTDERR:\n${this.gatewayProc.stderr}`,
         );
       }
-      const logsReady =
-        this.gatewayProc.stdout.includes("[gateway] ready") ||
-        this.gatewayProc.stderr.includes("[gateway] ready");
-      if (logsReady) {
-        const probe = await this.exec(
-          [
-            "gateway",
-            "call",
-            "health",
-            "--port",
-            String(this.gatewayPort),
-            "--token",
-            this.gatewayToken,
-            "--json",
-            "--timeout",
-            "2000",
-          ],
-          { allowFailure: true, timeoutMs: 5_000 },
-        );
-        if (probe.exitCode === 0 && probe.json) {
+      // /healthz only proves the listener is live. /readyz also gates startup
+      // sidecars, agent database admission and request preparation. Probe it
+      // directly: waiting for a log then cold-starting another CLI consumed the
+      // remaining startup budget on macOS (and could select another Node runtime).
+      try {
+        const probe = await fetch(`http://127.0.0.1:${this.gatewayPort}/readyz`, {
+          signal: AbortSignal.timeout(Math.min(2_000, Math.max(1, deadline - Date.now()))),
+          redirect: "error",
+        });
+        const body = await probe.text();
+        lastDetail = `HTTP ${probe.status}: ${body.slice(0, 300)}`;
+        const health: unknown = JSON.parse(body);
+        if (
+          probe.status === 200 &&
+          health !== null &&
+          typeof health === "object" &&
+          "ready" in health &&
+          health.ready === true &&
+          !this.gatewayProc.exited &&
+          Date.now() < deadline
+        ) {
           return this.gatewayProc;
         }
-        lastDetail = `${probe.stdout} ${probe.stderr}`.trim().slice(0, 300);
+      } catch (error) {
+        lastDetail = `${lastDetail} ${error instanceof Error ? error.message : String(error)}`.trim().slice(-500);
       }
-      await new Promise((r) => setTimeout(r, 200));
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await new Promise((r) => setTimeout(r, Math.min(200, remaining)));
     }
 
     throw new Error(
