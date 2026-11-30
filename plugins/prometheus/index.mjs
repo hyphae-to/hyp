@@ -151,7 +151,7 @@ if (!topic || !hello.targets.includes(topic)) {
   throw new Error(`Topic '${topic}' not in configured targets: ${hello.targets.join(", ")}`);
 }
 
-async function handleRequest(req, res) {
+async function handleRequest(req, res, expectContinue = false) {
   if (answerWebhookReadiness(req, res, expectedPath, (bearerToken || basicAuth || webhookSecret) && isLoopbackHost(host))) return;
   const path = (req.url ?? "").split("?")[0];
 
@@ -190,7 +190,15 @@ async function handleRequest(req, res) {
     }
   }
 
-  const raw = await readWebhookBody(req, maxBodyBytes);
+  // A missing or malformed signature cannot authenticate any body. A well-formed
+  // signature still needs the bounded full body and constant-time comparison below.
+  if (expectContinue && webhookSecret && (typeof req.headers["x-webhook-signature-256"] !== "string" ||
+      !/^sha256=[a-f0-9]{64}$/i.test(req.headers["x-webhook-signature-256"]))) {
+    sendJson(res, 401, { error: "invalid_signature" }, { connection: "close" });
+    return;
+  }
+
+  const raw = await readWebhookBody(req, maxBodyBytes, expectContinue ? () => res.writeContinue() : undefined);
   if (raw === undefined) return;
   if (raw === null) {
     sendJson(res, 413, { error: "payload_too_large" }, { connection: "close" });
@@ -316,13 +324,17 @@ async function handleRequest(req, res) {
   }
 }
 
-const server = createServer((req, res) => {
-  handleRequest(req, res).catch(() => {
+const dispatchRequest = (req, res, expectContinue = false) => {
+  handleRequest(req, res, expectContinue).catch(() => {
     if (res.destroyed || res.writableEnded) return;
     if (res.headersSent) res.destroy();
     else res.writeHead(400, { "content-type": "application/json" }).end('{"error":"invalid_request"}');
   });
-});
+};
+
+const server = createServer(dispatchRequest);
+// Suppress Node's automatic 100: the same route/auth/body preflight must run first.
+server.on("checkContinue", (req, res) => dispatchRequest(req, res, true));
 
 server.on("error", (error) => {
   console.error(`prometheus server error: ${error instanceof Error ? error.message : String(error)}`);

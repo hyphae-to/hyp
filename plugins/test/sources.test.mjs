@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -213,6 +213,145 @@ test("migrated webhook listeners survive incomplete bodies and accept subsequent
     assert.equal(plugin.events.length, 1);
   }
 });
+
+// Observe the actual listener's interim and complete final responses. A rejected
+// Expect request sends headers only; an accepted request uploads exactly once.
+function expectWebhook(url, body, headers, { chunked = false, beforeBody } = {}) {
+  return new Promise((resolve, reject) => {
+    let continues = 0;
+    const req = request(url, {
+      method: "POST",
+      headers: { expect: "100-continue", ...(chunked ? { "transfer-encoding": "chunked" } : { "content-length": Buffer.byteLength(body) }), ...headers },
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("error", reject);
+      res.on("end", () => resolve({ status: res.statusCode, continues, complete: res.complete, connection: res.headers.connection, body: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    req.setTimeout(5_000, () => req.destroy(new Error("Expect negotiation timed out")));
+    req.on("continue", () => {
+      continues++;
+      Promise.resolve().then(() => beforeBody?.()).then(() => req.end(body), reject);
+    });
+    req.flushHeaders();
+  });
+}
+
+for (const name of ["prometheus", "webhook"]) {
+  test(`${name} negotiates Expect only after route, credentials and declared body cap`, async () => {
+    const secret = "expect-protocol-fixture";
+    const prefix = name.toUpperCase();
+    // Control only this subprocess's wall clock: header acceptance and body
+    // expiry are synchronized without a narrow scheduling deadline or sleeps.
+    const clockDir = tempDir();
+    const clockFile = join(clockDir, "now");
+    const clockModule = join(clockDir, "clock.mjs");
+    const now = Date.now();
+    writeFileSync(clockFile, String(now));
+    writeFileSync(clockModule, `import { readFileSync } from "node:fs"; Date.now = () => Number(readFileSync(${JSON.stringify(clockFile)}, "utf8"));`);
+    const plugin = startPlugin(name, {
+      NODE_OPTIONS: `--import=${clockModule}`,
+      [`${prefix}_PORT`]: "0", [`${prefix}_LEGACY_NATIVE`]: "1", [`${prefix}_MAX_BODY_BYTES`]: "256",
+      ...(name === "prometheus" ? { PROMETHEUS_BEARER_TOKEN: secret, PROMETHEUS_WEBHOOK_SECRET: secret } : { WEBHOOK_SECRET: secret }),
+    });
+    const url = await plugin.webhookUrl();
+    const body = name === "prometheus" ? '{"alerts":[{"labels":{"alertname":"ExpectAccepted"}}]}' : '{"message":"ExpectAccepted"}';
+    const headers = (raw) => ({ authorization: `Bearer ${secret}`, "x-webhook-signature-256": `sha256=${hmac("sha256", secret, raw)}` });
+    const valid = await expectWebhook(url, body, headers(body));
+    assert.equal(valid.status, name === "prometheus" ? 200 : 202);
+    assert.equal(valid.continues, 1);
+    assert.equal(valid.complete, true);
+    assert.equal(plugin.events.length, 1);
+
+    const padded = { ...JSON.parse(body), padding: "" };
+    const boundary = JSON.stringify({ ...padded, padding: "x".repeat(256 - Buffer.byteLength(JSON.stringify(padded))) });
+    const atLimit = await expectWebhook(url, boundary, headers(boundary));
+    assert.equal(atLimit.status, valid.status, "the exact body cap is accepted");
+    assert.equal(atLimit.continues, 1);
+    assert.equal(plugin.events.length, 2);
+    const tokenList = await expectWebhook(url, body, { ...headers(body), expect: "100-continue, extension" });
+    assert.equal(tokenList.status, valid.status);
+    assert.equal(tokenList.continues, 1);
+    assert.equal(tokenList.complete, true);
+    const oversized = boundary.replace('"padding":"', '"padding":"x');
+    const rejected = await expectWebhook(url, oversized, headers(oversized));
+    assert.equal(rejected.status, 413);
+    assert.equal(rejected.complete, true, "a reset without a complete 413 is not success");
+    assert.equal(rejected.continues, 0, "known oversized bodies must never be invited to upload");
+
+    const unauthorized = await expectWebhook(url, body, name === "prometheus"
+      ? { ...headers(body), authorization: "Bearer wrong" }
+      : { ...headers(body), "x-webhook-signature-256": "sha256=malformed" });
+    assert.equal(unauthorized.status, 401);
+    assert.equal(unauthorized.continues, 0);
+    assert.equal(unauthorized.complete, true);
+    const missingSignature = await expectWebhook(url, body, { authorization: `Bearer ${secret}` });
+    assert.equal(missingSignature.status, 401);
+    assert.equal(missingSignature.continues, 0);
+    assert.equal(missingSignature.complete, true);
+    assert.equal(missingSignature.connection, "close", "an unread rejected upload must not be auto-drained on keep-alive");
+    const huge = JSON.stringify({ ...JSON.parse(body), padding: "x".repeat(2 * 1024 * 1024) });
+    const noUpload = await expectWebhook(url, huge, { authorization: `Bearer ${secret}` }, { chunked: true });
+    assert.equal(noUpload.status, 401);
+    assert.equal(noUpload.continues, 0);
+    assert.equal(noUpload.complete, true);
+    assert.equal(noUpload.connection, "close");
+    const ordinaryOversized = await post(url, oversized, { authorization: `Bearer ${secret}` });
+    assert.equal(ordinaryOversized.status, 413, "ordinary missing-signature requests still hit the bounded reader");
+    await ordinaryOversized.text();
+    if (name === "webhook") {
+      const expired = await expectWebhook(url, body, { ...headers(body), "x-webhook-timestamp": "1" });
+      assert.equal(expired.status, 401);
+      assert.equal(expired.continues, 0);
+      assert.equal(expired.complete, true);
+    }
+    const wrongRoute = await expectWebhook(new URL("/wrong-route", url), body, headers(body));
+    assert.equal(wrongRoute.status, 404);
+    assert.equal(wrongRoute.continues, 0);
+
+    if (name === "webhook") {
+      // Headers start with almost the entire replay window remaining. Advance
+      // the subprocess clock only after it has invited the signed full body.
+      const timestamp = String(now - 1_000);
+      const late = await expectWebhook(url, body, {
+        ...headers(body), "x-webhook-timestamp": timestamp,
+        "x-webhook-signature-256": `sha256=${hmac("sha256", secret, `${timestamp}.${body}`)}`,
+      }, { beforeBody: () => writeFileSync(clockFile, String(Number(timestamp) + 300_001)) });
+      assert.equal(late.continues, 1, "fresh headers must reach body acceptance");
+      assert.equal(late.status, 401, "an expired upload must not publish");
+      assert.match(late.body, /timestamp_out_of_window/);
+      assert.equal(late.complete, true);
+      writeFileSync(clockFile, String(now));
+    }
+    const badSignature = await expectWebhook(url, body, { ...headers(body), "x-webhook-signature-256": `sha256=${flipBit(hmac("sha256", secret, body))}` });
+    assert.equal(badSignature.status, 401);
+    assert.equal(badSignature.continues, 1, "a well-formed HMAC requires the full body to verify");
+    const chunked = await expectWebhook(url, oversized, headers(oversized), { chunked: true });
+    assert.equal(chunked.status, 413);
+    assert.equal(chunked.complete, true);
+    assert.equal(chunked.continues, 1, "unknown lengths still enforce the streaming cap");
+    assert.equal(plugin.events.length, 3, "rejections must not publish");
+    const normal = await post(url, body, headers(body));
+    assert.equal(normal.status, valid.status);
+    assert.equal(plugin.events.length, 4, "normal non-Expect clients still publish");
+    const legacyUrl = new URL(url);
+    const legacy = await new Promise((resolve, reject) => {
+      let response = "";
+      const socket = createConnection({ host: legacyUrl.hostname, port: Number(legacyUrl.port) }, () => {
+        const auth = Object.entries(headers(body)).map(([key, value]) => `${key}: ${value}\r\n`).join("");
+        socket.write(`POST ${legacyUrl.pathname} HTTP/1.0\r\nHost: ${legacyUrl.host}\r\nExpect: 100-continue\r\nContent-Length: ${Buffer.byteLength(body)}\r\n${auth}\r\n${body}`);
+      });
+      socket.setTimeout(5_000, () => socket.destroy(new Error("HTTP/1.0 response timed out")));
+      socket.on("data", (chunk) => { response += chunk.toString(); });
+      socket.on("error", reject);
+      socket.on("end", () => resolve(response));
+    });
+    assert.doesNotMatch(legacy, /HTTP\/1\.[01] 100 /, "HTTP/1.0 must not receive an unsolicited interim response");
+    assert.match(legacy, new RegExp(`^HTTP/1\\.[01] ${valid.status} `));
+    assert.equal(plugin.events.length, 5);
+  });
+}
 
 test("migrated Alertmanager listener rejects deeply nested labels and continues", async () => {
   const plugin = startPlugin("prometheus", {
