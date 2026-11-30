@@ -522,6 +522,8 @@ struct ClassifiedItemMeta {
     channel: Option<String>,
     is_announcement: bool,
     notified: bool,
+    /// One Stop handoff if an interrupt announced during a Claude turn remains unread.
+    claude_stop_handoff: bool,
     claude_channel_wake: ClaudeChannelWake,
     /// True only for trusted daemon-generated host sleep/wake notices.
     /// Counted in the digest and excluded from Tier 4 Herdr cold-spawn triggers.
@@ -1383,6 +1385,7 @@ impl LocalDaemon {
                 channel: classification.parsed.channel,
                 is_announcement,
                 notified: false,
+                claude_stop_handoff: false,
                 claude_channel_wake: ClaudeChannelWake::Fresh,
                 is_wake_notice: false,
             },
@@ -5205,7 +5208,7 @@ async fn handle_mailbox_drain(
                     &batch.quarantined_receipts,
                 );
             } else {
-                daemon.commit_delivered_batch(&target_session_id, &batch);
+                daemon.commit_delivered_batch_scoped(&target_session_id, &batch, scope);
                 if scope == DrainScope::MidTurn {
                     daemon.record_midturn_digest_timestamp(
                         &target_session_id,
