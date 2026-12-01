@@ -532,7 +532,12 @@ async fn route_request(
     if method == Method::GET && path == "/v1/inbox" {
         let empty_sha = hex::encode(Sha256::digest(b""));
         let caller = require_auth(&node, &headers, "GET", &path_and_query, &empty_sha)?;
-        return Ok(start_inbox_sse_stream(node, caller));
+        let accepts_transfer_handles = query.get("transfer_handle").is_some_and(|v| v == "1");
+        return Ok(start_inbox_sse_stream(
+            node,
+            caller,
+            accepts_transfer_handles,
+        ));
     }
 
     // RAM-only Blind Ephemeral Drop Relay endpoints MUST be handled BEFORE generic body reads
@@ -976,7 +981,11 @@ async fn route_request(
                         .map(ToOwned::to_owned);
                     let to_handle = headers
                         .get("x-hyphae-transfer-to-handle")
-                        .and_then(|v| v.to_str().ok());
+                        .map(HeaderValue::to_str)
+                        .transpose()
+                        .map_err(|_| {
+                            NodeError::BadRequest("invalid transfer recipient handle".into())
+                        })?;
 
                     let res = node
                         .handle_server_upload_transfer(
@@ -1702,6 +1711,7 @@ fn start_drop_sse_stream(node: Arc<UnifiedNode>, mut sub: DropSubscription) -> R
 fn start_inbox_sse_stream(
     node: Arc<UnifiedNode>,
     caller: AuthenticatedPeer,
+    accepts_transfer_handles: bool,
 ) -> Response<BoxedBody> {
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
     let peer_id = caller.peer_id.clone();
@@ -1732,7 +1742,7 @@ fn start_inbox_sse_stream(
             if *shutdown_rx.borrow() || !node.is_peer_still_active(&peer_id) {
                 break;
             }
-            if !push_due_items_to_sse(&node, &peer_id, &tx).await {
+            if !push_due_items_to_sse(&node, &peer_id, accepts_transfer_handles, &tx).await {
                 break;
             }
             tokio::select! {
@@ -1772,6 +1782,7 @@ fn start_inbox_sse_stream(
 async fn push_due_items_to_sse(
     node: &UnifiedNode,
     peer_id: &str,
+    accepts_transfer_handles: bool,
     tx: &mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
 ) -> bool {
     // P1-4: Fail closed before pulling or pushing any queued items for a revoked/inactive peer.
@@ -1802,6 +1813,7 @@ async fn push_due_items_to_sse(
             .transfers()
             .due_transfer(
                 peer_id,
+                accepts_transfer_handles,
                 |id| node.is_in_flight(peer_id, &format!("transfer:{id}")),
                 now,
             )

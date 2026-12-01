@@ -28,6 +28,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -40,10 +41,10 @@ use hyp_crypto::transfer::{
     StreamEncryptParams, TarInputEntry, TarPackOptions, encrypt_stream_v2, pack_tar_gz,
 };
 use hyp_crypto::{Ed25519KeyPair, SecretBackend};
-use hyp_node::engine::http_util::{HttpClient, full_body};
+use hyp_node::engine::http_util::{HttpClient, SseParser, full_body};
 use hyp_node::engine::{NodeConfig, NodeError, UnifiedNode};
 use hyp_proto::address::NodeId;
-use hyp_proto::manifest::{OkpCurve, OkpJwk};
+use hyp_proto::manifest::{CapabilityToken, OkpCurve, OkpJwk};
 use hyp_proto::problem::{CONTENT_TYPE_PROBLEM_JSON, ProblemDetails};
 use hyp_proto::scopes::ScopePreset;
 use hyp_store::{MailboxKind, TransferRecord, TransferState, TrustTier, now_ms, sha256_hex};
@@ -496,6 +497,183 @@ async fn http_post_messages_rate_limit_429_includes_retry_after_header() {
 // ============================================================================
 // 3. Real HTTP `PeerLink` Streaming E2EE Transfer Mutated-Valid Matrix
 // ============================================================================
+
+#[tokio::test]
+async fn handle_addressed_transfers_keep_their_recipient_across_retries_and_legacy_links() {
+    for legacy_relay in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let admin = Ed25519KeyPair::generate().unwrap();
+        let mut hub_config =
+            NodeConfig::router(NodeId::new("transfer-hub").unwrap(), dir.path().join("hub"));
+        hub_config.secret_backend = Some(SecretBackend::File);
+        hub_config.admin_jwk = Some(OkpJwk::new(OkpCurve::Ed25519, &admin.public_key_bytes()));
+        if legacy_relay {
+            let mut caps = hub_config.advertised_capabilities();
+            caps.retain(|cap| *cap != CapabilityToken::TransferHandleV1);
+            hub_config.capabilities_override = Some(caps);
+        }
+        let hub = UnifiedNode::open(hub_config).unwrap();
+        let (addr, server) = Arc::clone(&hub).serve(loopback_zero()).await.unwrap();
+        let hub_url = format!("http://{addr}");
+        let open = |id: &str| {
+            let mut config = NodeConfig::local(NodeId::new(id).unwrap(), dir.path().join(id));
+            config.secret_backend = Some(SecretBackend::File);
+            UnifiedNode::open(config).unwrap()
+        };
+        let sender = open("sender@box");
+        let receiver = open("receiver@box");
+        let scopes = ScopePreset::Member.expand();
+        let refs: Vec<_> = scopes.iter().map(String::as_str).collect();
+        for node in [&sender, &receiver] {
+            let (invite, _) = hub
+                .create_admin_invite(
+                    &admin,
+                    node.node_id().as_str(),
+                    &refs,
+                    TrustTier::Org,
+                    300_000,
+                )
+                .unwrap();
+            node.accept_am2_invite(&invite).await.unwrap();
+        }
+        receiver
+            .register_handle("other", "aaa-bystander")
+            .await
+            .unwrap();
+        receiver
+            .register_handle("target", "recipient")
+            .await
+            .unwrap();
+        assert!(receiver.disconnect_peer("transfer-hub").await);
+
+        let file = stage_tar_entry(
+            dir.path(),
+            "synthetic.txt",
+            "synthetic.txt",
+            b"transfer fixture",
+        );
+        let addressed = sender
+            .send_files(
+                "receiver@box",
+                Some("recipient"),
+                std::slice::from_ref(&file),
+                None,
+            )
+            .await;
+        let addressed_id = if legacy_relay {
+            let Err(NodeError::CapabilityUnsupported(problem)) = addressed else {
+                panic!("expected a handle capability error, got {addressed:?}");
+            };
+            assert_eq!(problem.extensions["capability"], "transfer.handle.v1");
+            None
+        } else {
+            let addressed = addressed.unwrap();
+            let (record, blob) = {
+                let db = hub.db();
+                let store = db.transfers();
+                (
+                    store.get(&addressed.id).unwrap().unwrap(),
+                    store
+                        .read_blob("receiver@box", &addressed.id)
+                        .unwrap()
+                        .unwrap(),
+                )
+            };
+            assert_eq!(record.to_handle.as_deref(), Some("recipient"));
+            let link = sender.peer_link("transfer-hub").await.unwrap();
+            for handle in [Some("recipient"), Some("aaa-bystander"), None] {
+                let retry = link
+                    .upload_transfer(
+                        &record.id,
+                        &record.to_node,
+                        handle,
+                        &record.transfer_type,
+                        &record.header_json,
+                        &record.sha256,
+                        Bytes::copy_from_slice(&blob),
+                    )
+                    .await;
+                if handle == Some("recipient") {
+                    assert!(retry.unwrap().deduplicated);
+                } else {
+                    let Err(NodeError::RemoteProblem(problem)) = retry else {
+                        panic!("expected a remote transfer conflict, got {retry:?}");
+                    };
+                    assert_eq!(
+                        (problem.status, problem.error.as_str()),
+                        (409, "id_conflict")
+                    );
+                }
+                assert_eq!(
+                    hub.db().transfers().get(&record.id).unwrap().unwrap(),
+                    record
+                );
+            }
+            Some(addressed.id)
+        };
+
+        let node_addressed = sender
+            .send_files("receiver@box", None, &[file], None)
+            .await
+            .unwrap();
+        let legacy_auth = Ed25519AuthBuilder::new("receiver@box", &receiver.identity().signing);
+        let legacy_req = legacy_auth.sign_request(Method::GET, &hub_url, "/v1/inbox", None, None);
+        let legacy_response = HttpClient::new()
+            .unwrap()
+            .request(legacy_req)
+            .await
+            .unwrap();
+        assert_eq!(legacy_response.status(), StatusCode::OK);
+        let mut stream = legacy_response.into_body();
+        let offered = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut parser = SseParser::new();
+            while let Some(frame) = stream.frame().await {
+                if let Ok(bytes) = frame.unwrap().into_data() {
+                    if let Some(event) = parser
+                        .feed(&bytes)
+                        .into_iter()
+                        .find(|e| e.event.as_deref() == Some("transfer"))
+                    {
+                        return serde_json::from_str::<Value>(&event.data).unwrap();
+                    }
+                }
+            }
+            panic!("legacy inbox closed before offering the node-addressed transfer");
+        })
+        .await
+        .unwrap();
+        assert_eq!(offered["id"], node_addressed.id);
+        assert!(offered.get("to_handle").is_none());
+        drop(stream);
+
+        receiver
+            .connect_peer("transfer-hub", &hub_url)
+            .await
+            .unwrap();
+        wait_for_mailbox_item(&receiver, "other", Duration::from_secs(5), |m| {
+            m.kind == MailboxKind::Transfer && m.text.contains(&node_addressed.id)
+        })
+        .await;
+        if let Some(id) = addressed_id {
+            wait_for_mailbox_item(&receiver, "target", Duration::from_secs(5), |m| {
+                m.kind == MailboxKind::Transfer && m.text.contains(&id)
+            })
+            .await;
+            assert!(
+                receiver
+                    .peek_local_inbox("other", 10)
+                    .unwrap()
+                    .iter()
+                    .all(|m| !m.text.contains(&id))
+            );
+        }
+
+        sender.shutdown();
+        receiver.shutdown();
+        hub.shutdown();
+        server.abort();
+    }
+}
 
 #[tokio::test]
 async fn http_peerlink_streaming_e2ee_transfer_mutated_valid_matrix() {

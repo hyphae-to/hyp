@@ -1059,7 +1059,8 @@ impl PeerLink {
         last_event_id: Option<&str>,
         cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<Response<Incoming>, NodeError> {
-        let mut req = self.build_request(Method::GET, "/v1/inbox", None, None)?;
+        // Older relays ignore the query; current relays require it for handle-addressed offers.
+        let mut req = self.build_request(Method::GET, "/v1/inbox?transfer_handle=1", None, None)?;
         req.headers_mut()
             .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         if let Some(id) = last_event_id {

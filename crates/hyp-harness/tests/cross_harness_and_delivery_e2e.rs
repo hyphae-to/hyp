@@ -1564,6 +1564,18 @@ async fn suite_3b_live_e2ee_file_drop_via_mcp() {
         )
         .await;
     assert!(!a_err);
+    let mut other_mcp = TestMcpClient::spawn(McpOptions::new(bob_sock.clone()));
+    other_mcp.initialize().await;
+    let (other_txt, other_err) = other_mcp
+        .call_verified_claude(
+            &bob_sock,
+            "bob-other",
+            "hyp_mesh",
+            json!({ "action": "join", "handle": "aaa-bystander" }),
+        )
+        .await;
+    assert!(!other_err, "{other_txt}");
+    let mut wakes = bob_node.subscribe_local_inbox();
     let (_, b_err) = bob_mcp
         .call_verified_claude(
             &bob_sock,
@@ -1601,7 +1613,30 @@ async fn suite_3b_live_e2ee_file_drop_via_mcp() {
     assert!(send_val["ciphertextBytes"].as_u64().unwrap_or(0) > 0);
 
     // Wait for Bob to automatically download, decrypt, verify & enqueue the Transfer notification!
+    let woke = tokio::time::timeout(Duration::from_secs(10), wakes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        woke, "claude:bob-f",
+        "addressed transfer woke another session"
+    );
     wait_for_pending_count(&bob_sock, "claude:bob-f", 1).await;
+    let (other_inbox, other_err) = other_mcp
+        .call_verified_claude(
+            &bob_sock,
+            "bob-other",
+            "hyp_inbox",
+            json!({ "state": "unread", "filter": { "kind": "transfer" }, "ack": true }),
+        )
+        .await;
+    assert!(!other_err, "{other_inbox}");
+    let other: Value = serde_json::from_str(&other_inbox).unwrap();
+    assert_eq!(
+        other["items"].as_array().unwrap().len(),
+        0,
+        "wrong-recipient notice: {other}"
+    );
 
     let (inbox_txt, inbox_err) = bob_mcp
         .call_verified_claude(
@@ -1625,6 +1660,7 @@ async fn suite_3b_live_e2ee_file_drop_via_mcp() {
 
     alice_mcp.close().await;
     bob_mcp.close().await;
+    other_mcp.close().await;
     alice_daemon.stop().await;
     bob_daemon.stop().await;
     hub.shutdown();
