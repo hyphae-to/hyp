@@ -36,8 +36,7 @@ struct McpSocketContext {
     channel_ready: bool,
     channel_session_id: Option<String>,
     ephemeral_client_id: Option<String>,
-    #[allow(dead_code)]
-    session_token: Option<String>,
+    verified_session_id: Option<String>,
     hints: TransportHints,
 }
 
@@ -468,12 +467,37 @@ pub(super) async fn handle_connection<R, W>(
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty() && s.len() <= 64)
                             .map(ToString::to_string);
-                        let session_token = packet
-                            .get("sessionToken")
+                        // A session ID is only a routing hint. Reattach a channel only with
+                        // the session capability exported by SessionStart / a verified call.
+                        // This does not authorize tool calls or restore explicit enrollment.
+                        let resumed_session = packet
+                            .get("sessionId")
                             .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| is_valid_session_token(s))
-                            .map(ToString::to_string);
+                            .filter(|sid| is_valid_session_id(sid))
+                            .filter(|sid| {
+                                backend == Some(HarnessKind::Claude)
+                                    && sid.starts_with("claude:")
+                                    && ephemeral_client_id.is_none()
+                                    && packet
+                                        .get("sessionToken")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|token| {
+                                            is_valid_session_token(token)
+                                                && super::verify_session_token_ct(
+                                                    &daemon.session_token_for(sid),
+                                                    Some(token),
+                                                )
+                                        })
+                                    && daemon
+                                        .node
+                                        .db()
+                                        .local()
+                                        .get_session(sid)
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|session| session.handle.is_some())
+                            })
+                            .map(str::to_owned);
                         let hints = TransportHints::from_packet(&packet, backend);
                         mcp_ctx = Some(McpSocketContext {
                             backend,
@@ -481,9 +505,18 @@ pub(super) async fn handle_connection<R, W>(
                             channel_ready: false,
                             channel_session_id: None,
                             ephemeral_client_id,
-                            session_token,
+                            verified_session_id: None,
                             hints,
                         });
+                        if let (Some(ctx), Some(sid)) = (mcp_ctx.as_mut(), resumed_session) {
+                            ctx.set_channel_session(
+                                &daemon,
+                                conn_id,
+                                &chan_tx,
+                                &sid,
+                                HarnessKind::Claude,
+                            );
+                        }
                     }
                     "channel.ready" => {
                         if let Some(ref mut ctx) = mcp_ctx {
@@ -548,7 +581,7 @@ pub(super) async fn handle_connection<R, W>(
                         )
                         .await;
 
-                        let resp = match resolved_session {
+                        let mut resp = match resolved_session {
                             Ok(session_id) => {
                                 match daemon.dispatch_tool(&session_id, tool_name, &args).await {
                                     Ok(result) => json!({ "id": req_id, "result": result }),
@@ -563,6 +596,18 @@ pub(super) async fn handle_connection<R, W>(
                                 "error": { "code": code, "message": message }
                             }),
                         };
+                        // Private shim credential: never part of MCP tool output. Only a
+                        // host-verified call can mint this reconnect capability, never scratch.
+                        if let Some(sid) = mcp_ctx
+                            .as_ref()
+                            .filter(|ctx| ctx.channel)
+                            .and_then(|ctx| ctx.verified_session_id.as_deref())
+                            .filter(|sid| sid.starts_with("claude:"))
+                        {
+                            resp["channelResume"] = json!({
+                                "sessionId": sid, "sessionToken": daemon.session_token_for(sid)
+                            });
+                        }
                         if write_ndjson_line_async(&mut write_half, &resp)
                             .await
                             .is_err()
@@ -678,6 +723,9 @@ async fn resolve_tool_caller(
     call_id: Option<&str>,
     call_token: Option<&str>,
 ) -> Result<String, (String, String)> {
+    if let Some(ctx) = mcp_ctx.as_deref_mut() {
+        ctx.verified_session_id = None;
+    }
     // 1. Primary path: host-verified PreToolUse registration (`callToken` or `_meta` `callId`).
     if call_id.is_some_and(|s| !s.is_empty()) || call_token.is_some_and(|s| !s.is_empty()) {
         let wait = if call_token.is_some() {
@@ -695,7 +743,7 @@ async fn resolve_tool_caller(
                 harness,
                 ..
             } => {
-                let patch = mcp_ctx
+                let mut patch = mcp_ctx
                     .as_deref()
                     .map(|ctx| ctx.hints.backend_patch(Some(harness)))
                     .unwrap_or_else(|| {
@@ -703,6 +751,7 @@ async fn resolve_tool_caller(
                         m.insert("kind".into(), json!(harness.as_str()));
                         m
                     });
+                patch.insert("ephemeral".into(), json!(false));
                 let session = daemon.merge_session_backend_and_index(
                     &session_id,
                     &patch,
@@ -710,6 +759,7 @@ async fn resolve_tool_caller(
                 );
                 daemon.bump_ui_rev();
                 if let Some(ctx) = mcp_ctx.as_deref_mut() {
+                    ctx.verified_session_id = Some(session_id.clone());
                     ctx.set_channel_session(daemon, conn_id, chan_tx, &session_id, harness);
                     let mut hints = ctx.hints.clone();
                     // Sparse MCP calls must keep T3 hints previously supplied by hooks.
@@ -768,7 +818,32 @@ async fn resolve_tool_caller(
         if let Some(ref cid) = ctx.ephemeral_client_id {
             let harness = ctx.backend.unwrap_or(HarnessKind::Claude);
             let session_id = format!("{}:{cid}", harness.as_str());
-            let patch = ctx.hints.backend_patch(Some(harness));
+            // Scratch IDs cannot reclaim a native session by asserting its suffix.
+            // Persist provenance so the boundary survives daemon restarts as well.
+            let existing = daemon
+                .node
+                .db()
+                .local()
+                .get_session(&session_id)
+                .map_err(|_| {
+                    (
+                        "caller_unverifiable".to_string(),
+                        "Could not verify scratch session ownership.".to_string(),
+                    )
+                })?;
+            if existing.is_some_and(|session| {
+                serde_json::from_str::<Value>(&session.backend_json)
+                    .ok()
+                    .and_then(|v| v.get("ephemeral").and_then(Value::as_bool))
+                    != Some(true)
+            }) {
+                return Err((
+                    "caller_unverifiable".into(),
+                    "Scratch client ID conflicts with a native harness session.".into(),
+                ));
+            }
+            let mut patch = ctx.hints.backend_patch(Some(harness));
+            patch.insert("ephemeral".into(), json!(true));
             let _ = daemon.merge_session_backend_and_index(
                 &session_id,
                 &patch,
