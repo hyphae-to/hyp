@@ -334,7 +334,10 @@ fn build_mcp_hello(options: &McpOptions, ephemeral_client_id: Option<&str>) -> V
     }
     if let Some(sess_tok) = crate::hooks::infer_session_token_from_env() {
         pkt.insert("sessionToken".into(), json!(sess_tok));
-        if !options.ephemeral && options.backend == Some(HarnessKind::Claude) {
+        if !options.ephemeral
+            && (options.backend == Some(HarnessKind::Claude)
+                || (options.channel && options.backend.is_none()))
+        {
             if let Some(sid) = hyp_harness_ipc::ambient_env_var("HYPHAE_SESSION_ID").filter(|sid| {
                 sid.starts_with("claude:") && hyp_harness_ipc::caller::is_valid_session_id(sid)
             }) {

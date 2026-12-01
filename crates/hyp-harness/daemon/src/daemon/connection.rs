@@ -475,7 +475,7 @@ pub(super) async fn handle_connection<R, W>(
                             .and_then(Value::as_str)
                             .filter(|sid| is_valid_session_id(sid))
                             .filter(|sid| {
-                                backend == Some(HarnessKind::Claude)
+                                backend.is_none_or(|backend| backend == HarnessKind::Claude)
                                     && sid.starts_with("claude:")
                                     && ephemeral_client_id.is_none()
                                     && packet

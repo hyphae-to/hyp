@@ -36,9 +36,21 @@ impl Client {
         credential: Option<(&str, &str)>,
         name: &str,
     ) -> Self {
+        Self::spawn_config(home, socket, credential, name, false)
+    }
+    fn spawn_config(
+        home: &Path,
+        socket: &Path,
+        credential: Option<(&str, &str)>,
+        name: &str,
+        legacy_channel: bool,
+    ) -> Self {
         let mut cmd = isolated_cmd(home);
         cmd.args(["mcp", socket.to_str().unwrap()])
             .stdin(Stdio::piped());
+        if legacy_channel {
+            cmd.arg("--claude-channel");
+        }
         if let Some((sid, token)) = credential {
             cmd.env("HYPHAE_SESSION_ID", sid)
                 .env("HYPHAE_SESSION_TOKEN", token);
@@ -291,7 +303,8 @@ async fn fresh_process_recovers_enrollment_and_transport_without_rejoin_and_reje
     );
     // Fresh owner wins; closing older authenticated channels must not tear it down.
     let stale = raw_channel(socket, SID, Some(token)).await;
-    let mut newest = Client::spawn(dir.path(), socket, Some((SID, token)));
+    let mut newest =
+        Client::spawn_config(dir.path(), socket, Some((SID, token)), "legacy-host", true);
     drop(stale);
     drop(resumed);
     drop((no_proof, wrong, cross));
@@ -332,6 +345,15 @@ async fn fresh_process_recovers_enrollment_and_transport_without_rejoin_and_reje
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_ephemeral_socket_recovers_channel_from_last_verified_call_without_env_or_rejoin() {
+    lost_socket_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_channel_override_without_backend_recovers_from_socket_loss() {
+    lost_socket_case(true).await;
+}
+
+async fn lost_socket_case(legacy_channel: bool) {
     let dir = TempDir::new().unwrap();
     let node = node(dir.path());
     let daemon = LocalDaemon::start_tcp(
@@ -377,7 +399,17 @@ async fn lost_ephemeral_socket_recovers_channel_from_last_verified_call_without_
     }
     let _proxy = AbortOnDrop(proxy_task);
     // No SessionStart export: the only proof comes from this normal verified tool call.
-    let mut client = Client::spawn(dir.path(), &proxy_path, None);
+    let mut client = Client::spawn_config(
+        dir.path(),
+        &proxy_path,
+        None,
+        if legacy_channel {
+            "legacy-host"
+        } else {
+            "claude-code"
+        },
+        legacy_channel,
+    );
     client.verified(
         dir.path(),
         daemon.socket_path(),
