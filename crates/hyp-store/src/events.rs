@@ -318,6 +318,30 @@ impl<'a> EventStore<'a> {
         Ok(serde_json::to_string(&spec.filters)?)
     }
 
+    /// Checks local constraints before a remote update can change upstream state.
+    pub fn validate_subscription_update(&self, spec: &SubscriptionSpec) -> StoreResult<()> {
+        self.validate_subscription_spec(spec)?;
+        if let Some(previous) = load_subscription_by_id(self.db.conn(), &spec.id)? {
+            if previous.subscriber != spec.subscriber {
+                return Err(StoreError::IdConflict(
+                    "subscription belongs to another subscriber".into(),
+                ));
+            }
+        } else {
+            let count: i64 = self.db.conn().query_row(
+                "SELECT COUNT(*) FROM subscriptions WHERE subscriber = ?1",
+                params![spec.subscriber],
+                |r| r.get(0),
+            )?;
+            if count as usize >= self.limits().max_subscriptions_per_subscriber {
+                return Err(StoreError::QuotaExceeded(
+                    "maximum subscriptions reached".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Creates or updates a single subscription.
     ///
     /// Fails closed with [`StoreError::IdConflict`] if `spec.id` belongs to a different subscriber.
@@ -326,6 +350,16 @@ impl<'a> EventStore<'a> {
     pub fn upsert_subscription(
         &self,
         spec: &SubscriptionSpec,
+        now_ms: i64,
+    ) -> StoreResult<Subscription> {
+        self.upsert_subscription_with_meta(spec, None, now_ms)
+    }
+
+    /// Commits local subscription intent and its key/urgency together, including offline intent.
+    pub fn upsert_subscription_with_meta(
+        &self,
+        spec: &SubscriptionSpec,
+        meta: Option<&SubscriptionMeta>,
         now_ms: i64,
     ) -> StoreResult<Subscription> {
         let filters_json = self.validate_subscription_spec(spec)?;
@@ -400,6 +434,14 @@ impl<'a> EventStore<'a> {
                     now_ms,
                     now_ms
                 ],
+            )?;
+        }
+        if let Some(meta) = meta {
+            let key = format!("{SUBSCRIPTION_META_PREFIX}{}", spec.id);
+            tx.conn().execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, serde_json::to_string(meta)?],
             )?;
         }
         let saved = load_subscription_by_id(tx.conn(), &spec.id)?
@@ -1171,6 +1213,15 @@ impl<'a> EventStore<'a> {
         )?;
         tx.commit()?;
         Ok(row)
+    }
+
+    /// Marks a topic plan dirty before attempting remote I/O.
+    pub fn mark_pushdown_pending(&self, id: &str, now_ms: i64) -> StoreResult<()> {
+        self.db.conn().execute(
+            "UPDATE upstream_pushdowns SET synced_at = NULL, last_error = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now_ms, id],
+        )?;
+        Ok(())
     }
 
     /// Marks an upstream pushdown as synced at `now_ms` and clears `last_error`.

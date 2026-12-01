@@ -3859,70 +3859,31 @@ impl LocalDaemonInner {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        // Reuse existing subscription ID if caller supplied matching `key` (in-memory or persisted).
-        let existing_id = key.as_deref().and_then(|k| {
-            let cached = {
-                let guard = self.sub_meta.lock_state("sub_meta lock poisoned");
-                guard
-                    .get(session_id)
-                    .and_then(|list| list.iter().find(|s| s.key.as_deref() == Some(k)))
-                    .map(|s| s.id.clone())
-            };
-            cached.or_else(|| {
-                let db = self.node.db();
-                db.events()
-                    .find_subscription_by_key(session_id, k)
-                    .ok()
-                    .flatten()
-                    .map(|s| s.id)
-            })
-        });
-
+        // Key lookup and row/metadata commit share the node's subscription mutation lock.
+        let strict = args.get("strict").and_then(Value::as_bool) == Some(true);
         let res = self
             .node
-            .subscribe_local_or_remote(SubscribeRequest {
-                id: existing_id.clone(),
-                subscriber_session: session_id.to_string(),
-                qualified_topic,
-                filters: filters.clone(),
-                coalesce_seconds,
-                mode: urgency.to_store_mode(),
-            })
+            .subscribe_local_or_remote_with_meta(
+                SubscribeRequest {
+                    id: None,
+                    subscriber_session: session_id.to_string(),
+                    qualified_topic,
+                    filters: filters.clone(),
+                    coalesce_seconds,
+                    mode: urgency.to_store_mode(),
+                },
+                strict,
+                Some(SubscriptionMeta {
+                    key: key.clone(),
+                    urgency: Some(urgency.as_str().to_string()),
+                }),
+            )
             .await
             .map_err(node_err_tuple)?;
-
-        let strict = args.get("strict").and_then(Value::as_bool) == Some(true);
         let has_error = res
             .diagnostics
             .iter()
             .any(|d| d.severity == hyp_proto::filter::DiagnosticSeverity::Error);
-        if strict && has_error {
-            let msg = res
-                .diagnostics
-                .iter()
-                .find(|d| d.severity == hyp_proto::filter::DiagnosticSeverity::Error)
-                .map(|d| d.message.clone())
-                .unwrap_or_else(|| "Unreachable subscription".into());
-            let _ = self
-                .node
-                .db()
-                .events()
-                .delete_subscription(&res.subscription.id);
-            return Err(("unreachable_subscription".into(), msg));
-        }
-
-        {
-            let db = self.node.db();
-            db.events()
-                .set_subscription_meta(
-                    &res.subscription.id,
-                    &SubscriptionMeta {
-                        key: key.clone(),
-                        urgency: Some(urgency.as_str().to_string()),
-                    },
-                )
-                .map_err(store_err_tuple)?;
-        }
 
         {
             let mut guard = self.sub_meta.lock_state("sub_meta lock poisoned");
@@ -3939,11 +3900,7 @@ impl LocalDaemonInner {
 
         self.bump_ui_rev();
 
-        let outcome = if existing_id.is_some() {
-            "updated"
-        } else {
-            "created"
-        };
+        let outcome = if res.updated { "updated" } else { "created" };
         Ok(json!({
             "id": res.subscription.id,
             "originNode": res.origin_node,
@@ -3951,7 +3908,8 @@ impl LocalDaemonInner {
             "mode": urgency.as_str(),
             "outcome": outcome,
             "filters": filters,
-            "reachable": !has_error,
+            "reachable": !has_error && !res.pending_sync,
+            "pendingSync": res.pending_sync,
             "pushdownShards": res.pushdown_shards,
             "diagnostics": res.diagnostics,
         }))
@@ -3978,18 +3936,17 @@ impl LocalDaemonInner {
             .unwrap_or_else(|| key.to_string())
     }
 
-    fn delete_session_subscription(
+    async fn delete_session_subscription(
         &self,
         session_id: &str,
         sub_id: &str,
         clear_cache_if_missing: bool,
     ) -> Result<bool, (String, String)> {
-        let removed = {
-            let db = self.node.db();
-            db.events()
-                .delete_subscription_for_subscriber(sub_id, session_id)
-                .map_err(store_err_tuple)?
-        };
+        let removed = self
+            .node
+            .unsubscribe_session_stream(session_id, sub_id)
+            .await
+            .map_err(node_err_tuple)?;
         if removed || clear_cache_if_missing {
             let mut guard = self.sub_meta.lock_state("sub_meta lock poisoned");
             if let Some(list) = guard.get_mut(session_id) {
@@ -4014,7 +3971,9 @@ impl LocalDaemonInner {
             return Err(invalid_request("Expected id or key"));
         };
 
-        let removed = self.delete_session_subscription(session_id, &sub_id, true)?;
+        let removed = self
+            .delete_session_subscription(session_id, &sub_id, true)
+            .await?;
         if removed {
             self.bump_ui_rev();
         }
@@ -6527,7 +6486,10 @@ fn handle_session_rule(daemon: &LocalDaemonInner, packet: &Map<String, Value>) -
     })
 }
 
-fn handle_session_unsubscribe(daemon: &LocalDaemonInner, packet: &Map<String, Value>) -> Value {
+async fn handle_session_unsubscribe(
+    daemon: &LocalDaemonInner,
+    packet: &Map<String, Value>,
+) -> Value {
     let sel = match SessionSelector::from_packet(packet) {
         Ok(s) => s,
         Err((code, msg)) => return json!({ "ok": false, "code": code, "error": msg }),
@@ -6582,33 +6544,13 @@ fn handle_session_unsubscribe(daemon: &LocalDaemonInner, packet: &Map<String, Va
         });
     }
 
-    let removed = match daemon.delete_session_subscription(&sess.id, &sub_id, false) {
+    let removed = match daemon
+        .delete_session_subscription(&sess.id, &sub_id, false)
+        .await
+    {
         Ok(removed) => removed,
         Err((code, msg)) => return json!({ "ok": false, "code": code, "error": msg }),
     };
-
-    if removed {
-        // Clean up local upstream_pushdowns cache if no remaining local subscribers watch this remote topic.
-        let my_node = daemon.node.node_id().as_str();
-        if sub.origin_node != "local" && sub.origin_node != my_node {
-            let db = daemon.node.db();
-            let remaining = db
-                .events()
-                .list_subscriptions(None)
-                .unwrap_or_default()
-                .into_iter()
-                .any(|s| s.origin_node == sub.origin_node && s.topic == sub.topic);
-            if !remaining {
-                if let Ok(pushdowns) = db.events().list_upstream_pushdowns(Some(&sub.origin_node)) {
-                    for pd in pushdowns {
-                        if pd.topic == sub.topic {
-                            let _ = db.events().delete_upstream_pushdown(&pd.id);
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     let rev = daemon.bump_ui_rev();
     json!({

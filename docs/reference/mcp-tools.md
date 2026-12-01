@@ -66,6 +66,15 @@ Discover topics and manage CloudEvents v1.0 stream subscriptions (both local `lo
 | `coalesceSeconds` | `integer` (`0..=600`) | Coalescing window |
 | `strict` | `boolean` | Fail closed on unreachable or invalid filters |
 
+Subscriptions belong to the verified session and survive a daemon restart with their key,
+filters, coalescing window and urgency. A transient remote connection failure accepts non-strict
+intent with `pendingSync: true` and `reachable: false`; retrying the same key updates that intent.
+Authenticated reconnect, peer reconciliation and the existing peer worker retry pending changes.
+Strict failures and authorization denials preserve any prior accepted subscription. Unsubscribe
+removes local intent immediately and retains an offline upstream withdrawal until it succeeds.
+Mesh leave releases the handle; use stream unsubscribe to remove a subscription.
+
+
 ---
 
 ## Conditional Tools (0 Schema Tokens When Disabled)

@@ -231,7 +231,9 @@ pub(super) async fn handle_connection<R, W>(
                     "session.mute" => Some(handle_session_mute(&daemon, &packet)),
                     "session.unmute" => Some(handle_session_unmute(&daemon, &packet)),
                     "session.rule" => Some(handle_session_rule(&daemon, &packet)),
-                    "session.unsubscribe" => Some(handle_session_unsubscribe(&daemon, &packet)),
+                    "session.unsubscribe" => {
+                        Some(handle_session_unsubscribe(&daemon, &packet).await)
+                    }
                     "session.leave_channel" => {
                         Some(handle_session_leave_channel(&daemon, &packet).await)
                     }
