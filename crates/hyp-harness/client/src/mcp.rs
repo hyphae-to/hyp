@@ -334,6 +334,16 @@ fn build_mcp_hello(options: &McpOptions, ephemeral_client_id: Option<&str>) -> V
     }
     if let Some(sess_tok) = crate::hooks::infer_session_token_from_env() {
         pkt.insert("sessionToken".into(), json!(sess_tok));
+        if !options.ephemeral
+            && (options.backend == Some(HarnessKind::Claude)
+                || (options.channel && options.backend.is_none()))
+        {
+            if let Some(sid) = hyp_harness_ipc::ambient_env_var("HYPHAE_SESSION_ID").filter(|sid| {
+                sid.starts_with("claude:") && hyp_harness_ipc::caller::is_valid_session_id(sid)
+            }) {
+                pkt.insert("sessionId".into(), json!(sid));
+            }
+        }
     }
     if let Some(codex_home) = hyp_harness_ipc::ambient_env_var("CODEX_HOME") {
         if !codex_home.is_empty() {
@@ -548,6 +558,7 @@ where
 {
     let ephemeral_client_id = options.ephemeral.then(generate_uuid_v4);
     let mut conn: Option<DaemonConn> = None;
+    let mut channel_resume: Option<Value> = None;
     let mut initialized = false;
     let mut initialize_seen = false;
     let mut channel_ready_sent = false;
@@ -560,10 +571,20 @@ where
         options: &McpOptions,
         ephemeral_client_id: Option<&str>,
         initialized: bool,
+        channel_resume: Option<&Value>,
         channel_ready_sent: &mut bool,
     ) -> Option<DaemonConn> {
         let (r, mut w) = connect_daemon_async(&options.socket_path).await.ok()?;
-        let hello = build_mcp_hello(options, ephemeral_client_id);
+        let mut hello = build_mcp_hello(options, ephemeral_client_id);
+        if !options.ephemeral {
+            if let Some(resume) = channel_resume.and_then(Value::as_object) {
+                for key in ["sessionId", "sessionToken"] {
+                    if let Some(value) = resume.get(key) {
+                        hello[key] = value.clone();
+                    }
+                }
+            }
+        }
         if write_ndjson_line_async(&mut w, &hello).await.is_err() {
             return None;
         }
@@ -702,6 +723,7 @@ where
                             &options,
                             ephemeral_client_id.as_deref(),
                             initialized,
+                            channel_resume.as_ref(),
                             &mut channel_ready_sent,
                         )
                         .await;
@@ -715,6 +737,11 @@ where
                 let Ok(Value::Object(mut resp)) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                // Consume only on the private daemon socket; never forward credentials
+                // to the host, model, logs or tool result content.
+                if let Some(resume) = resp.remove("channelResume") {
+                    channel_resume = Some(resume);
+                }
                 if resp.get("type").and_then(Value::as_str) == Some("channel.deliver")
                     && options.channel
                     && initialized
@@ -791,6 +818,7 @@ where
                                 &options,
                                 ephemeral_client_id.as_deref(),
                                 initialized,
+                                channel_resume.as_ref(),
                                 &mut channel_ready_sent,
                             )
                             .await;
@@ -880,6 +908,7 @@ where
                                 &options,
                                 ephemeral_client_id.as_deref(),
                                 initialized,
+                                channel_resume.as_ref(),
                                 &mut channel_ready_sent,
                             )
                             .await;
@@ -976,6 +1005,7 @@ where
                                 &options,
                                 ephemeral_client_id.as_deref(),
                                 initialized,
+                                channel_resume.as_ref(),
                                 &mut channel_ready_sent,
                             )
                             .await;
