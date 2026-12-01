@@ -4,7 +4,7 @@ use crate::engine::config::{
     NodeError, proto_ce_to_store, proto_filter_to_store, store_ce_to_proto, store_filter_to_proto,
 };
 use crate::engine::peer_link::{
-    PublishEventRequest, PutSubscriptionsRequest, SubscriptionInputWire,
+    PublishEventRequest, PutSubscriptionsRequest, PutSubscriptionsResponse, SubscriptionInputWire,
 };
 use crate::gates::VerifiedHumanClaim;
 use hyp_crypto::e2ee::{KvContext, KvEnvelopeV1, open_kv_entry};
@@ -54,6 +54,8 @@ pub struct SubscribeResult {
     pub topic: String,
     pub diagnostics: Vec<SubscriptionDiagnostic>,
     pub pushdown_shards: usize,
+    pub pending_sync: bool,
+    pub updated: bool,
 }
 
 impl UnifiedNode {
@@ -65,182 +67,356 @@ impl UnifiedNode {
         &self,
         req: SubscribeRequest,
     ) -> Result<SubscribeResult, NodeError> {
-        let known_peers: Vec<NodeId> = {
-            let db = self.db();
-            db.peers()
-                .list_peers(None)?
-                .into_iter()
-                .filter_map(|p| NodeId::new(p.peer_id).ok())
-                .collect()
-        };
+        self.subscribe_local_or_remote_with_meta(req, false, None)
+            .await
+    }
+
+    /// Commits accepted intent and MCP metadata together. Transient remote failures are pending
+    /// intent unless strict; rejected requests leave the previously accepted state untouched.
+    pub async fn subscribe_local_or_remote_with_meta(
+        &self,
+        req: SubscribeRequest,
+        strict: bool,
+        meta: Option<hyp_store::SubscriptionMeta>,
+    ) -> Result<SubscribeResult, NodeError> {
+        let _guard = self.stream_subscription_lock.lock().await;
+        let known_peers = self
+            .db()
+            .peers()
+            .list_peers(None)?
+            .into_iter()
+            .filter_map(|p| NodeId::new(p.peer_id).ok())
+            .collect::<Vec<_>>();
         let default_node = match self.default_remote_peer().await {
             Some(pid) => NodeScope::Remote(NodeId::new(pid)?),
             None => NodeScope::Local,
         };
         let resolved = resolve_topic(&req.qualified_topic, &known_peers, &default_node)?;
-        let topic_str = resolved.topic.as_str().to_string();
-        let origin_node_str = match &resolved.node {
+        let topic = resolved.topic.as_str().to_string();
+        let origin = match &resolved.node {
             NodeScope::Local => self.config.node_id.to_string(),
-            NodeScope::Remote(peer_id) => peer_id.to_string(),
+            NodeScope::Remote(peer) => peer.to_string(),
         };
-
-        let store_filters: Vec<hyp_store::Filter> =
-            req.filters.iter().map(proto_filter_to_store).collect();
-        let sub_id = req.id.unwrap_or_else(uuid_v4);
-        let now = now_ms();
-
-        // Fail-closed subscribe-time validation against attached `github-public` adapter for local topic.
-        let local_gh_adapter = if resolved.node == NodeScope::Local {
-            self.github_public_adapter()
-                .filter(|a| a.topic() == topic_str)
-        } else {
-            None
+        let keyed = match meta.as_ref().and_then(|m| m.key.as_deref()) {
+            Some(key) => self
+                .db()
+                .events()
+                .find_subscription_by_key(&req.subscriber_session, key)?,
+            None => None,
         };
-        let mut local_adapter_diags = Vec::new();
-        if let Some(ref adapter) = local_gh_adapter {
-            let diags = adapter
-                .validate_subscription(&topic_str, &req.filters)
-                .await;
-            if let Some(first_err) = diags
-                .iter()
-                .find(|d| d.severity == DiagnosticSeverity::Error)
-            {
-                return Err(NodeError::SubscriptionRejected {
-                    detail: first_err.message.clone(),
-                    diagnostics: diags,
-                });
-            }
-            local_adapter_diags = diags;
-        }
-
-        let subscription = {
-            let db = self.db();
-            db.events().upsert_subscription(
-                &SubscriptionSpec {
-                    id: sub_id,
-                    origin_node: origin_node_str.clone(),
-                    topic: topic_str.clone(),
-                    subscriber: req.subscriber_session.clone(),
-                    filters: store_filters,
-                    coalesce_seconds: i64::from(req.coalesce_seconds),
-                    max_batch_age_ms: None,
-                    max_wakes_per_hour: None,
-                    mode: req.mode,
-                },
-                now,
-            )?
+        let id = keyed.map(|s| s.id).or(req.id).unwrap_or_else(uuid_v4);
+        let previous = self.db().events().get_subscription(&id)?;
+        let spec = SubscriptionSpec {
+            id,
+            origin_node: origin.clone(),
+            topic: topic.clone(),
+            subscriber: req.subscriber_session,
+            filters: req.filters.iter().map(proto_filter_to_store).collect(),
+            coalesce_seconds: i64::from(req.coalesce_seconds),
+            max_batch_age_ms: None,
+            max_wakes_per_hour: None,
+            mode: req.mode,
         };
-
+        self.db().events().validate_subscription_update(&spec)?;
+        let mut diagnostics;
+        let mut pending_sync = false;
+        let mut sync_error = None;
+        let mut wire = None;
         if resolved.node == NodeScope::Local {
-            if let Some(ref adapter) = local_gh_adapter {
-                self.sync_github_public_subscriptions(adapter).await?;
+            diagnostics = diagnose_subscription(&topic, &req.filters, &self.local_topic_catalog());
+            if let Some(adapter) = self.github_public_adapter().filter(|a| a.topic() == topic) {
+                let adapter_diags = adapter.validate_subscription(&topic, &req.filters).await;
+                reject_subscription_diagnostics(&adapter_diags)?;
+                diagnostics.extend(adapter_diags);
             }
-            let catalog = self.local_topic_catalog();
-            let mut diagnostics = diagnose_subscription(&topic_str, &req.filters, &catalog);
-            diagnostics.extend(local_adapter_diags);
-            return Ok(SubscribeResult {
-                subscription,
-                origin_node: origin_node_str,
-                topic: topic_str,
-                diagnostics,
-                pushdown_shards: 0,
+            if strict {
+                reject_subscription_diagnostics(&diagnostics)?;
+            }
+        } else {
+            // Never queue intent for a revoked, paused, deleted, or unknown peer.
+            if !self
+                .db()
+                .peers()
+                .get_peer(&origin)?
+                .is_some_and(|p| p.status == hyp_store::PeerStatus::Active)
+            {
+                return Err(NodeError::Unauthorized(format!(
+                    "peer '{origin}' is not active"
+                )));
+            }
+            let mut subs = self.remote_topic_subscriptions(&origin, &topic)?;
+            // Remember the topic before sending a candidate: even a crash after remote commit
+            // must recover from prior accepted intent, never from an uncommitted strict request.
+            self.record_pushdown_state(
+                &origin,
+                &pushdown_request(&topic, &subscriptions_for_pushdown(&subs)),
+                subs.len(),
+                false,
+                None,
+            )?;
+            subs.retain(|s| s.id != spec.id);
+            let mut locals = subscriptions_for_pushdown(&subs);
+            locals.push(LocalSubscription {
+                filters: req.filters.clone(),
+                coalesce_seconds: req.coalesce_seconds,
             });
+            let candidate = pushdown_request(&topic, &locals);
+            let result = self.put_stream_pushdown(&origin, &candidate).await;
+            match result {
+                Ok(response) => {
+                    diagnostics = response.diagnostics;
+                    if let Some(err) = strict
+                        .then(|| reject_subscription_diagnostics(&diagnostics).err())
+                        .flatten()
+                    {
+                        // The server accepted PUT before returning diagnostics: restore only
+                        // prior accepted intent, retaining a withdrawal marker if it is offline.
+                        let _ = self.sync_remote_topic_locked(&origin, &topic).await;
+                        return Err(err);
+                    }
+                }
+                Err(err) if !strict && transient_subscription_error(&err) => {
+                    diagnostics = Vec::new();
+                    pending_sync = true;
+                    sync_error = Some(err.to_string());
+                }
+                Err(err) => {
+                    // A transport failure may occur after the server committed the candidate.
+                    // Reconcile from accepted local rows rather than keeping a rejected request.
+                    if transient_subscription_error(&err) {
+                        let _ = self.sync_remote_topic_locked(&origin, &topic).await;
+                    }
+                    return Err(err);
+                }
+            }
+            wire = Some((candidate, locals.len()));
         }
+        let subscription =
+            self.db()
+                .events()
+                .upsert_subscription_with_meta(&spec, meta.as_ref(), now_ms())?;
+        let pushdown_shards = if let Some((request, count)) = wire {
+            self.record_pushdown_state(
+                &origin,
+                &request,
+                count,
+                !pending_sync,
+                sync_error.as_deref(),
+            )?;
+            request.subscriptions.len()
+        } else {
+            if let Some(adapter) = self.github_public_adapter().filter(|a| a.topic() == topic) {
+                self.sync_github_public_subscriptions(&adapter).await?;
+            }
+            0
+        };
+        if let Some(old) = previous.as_ref().filter(|old| {
+            (old.origin_node != origin || old.topic != topic)
+                && old.origin_node != self.config.node_id.as_str()
+                && old.origin_node != LOCAL_NODE_ID
+        }) {
+            let _ = self
+                .sync_remote_topic_locked(&old.origin_node, &old.topic)
+                .await;
+        }
+        Ok(SubscribeResult {
+            subscription,
+            origin_node: origin,
+            topic,
+            diagnostics,
+            pushdown_shards,
+            pending_sync,
+            updated: previous.is_some(),
+        })
+    }
 
-        // Compile upstream pushdown plan across ALL local subscriptions on `(origin_node, topic)`.
-        let local_subs_for_topic: Vec<LocalSubscription> = {
+    fn remote_topic_subscriptions(
+        &self,
+        peer: &str,
+        topic: &str,
+    ) -> Result<Vec<Subscription>, NodeError> {
+        Ok(self
+            .db()
+            .events()
+            .list_subscriptions(None)?
+            .into_iter()
+            .filter(|s| s.origin_node == peer && s.topic == topic)
+            .collect())
+    }
+
+    // The cache records pending topics, including empty withdrawals. Its filters are never
+    // replayed as authority: every sync is rebuilt from current accepted subscription rows.
+    fn record_pushdown_state(
+        &self,
+        peer: &str,
+        request: &PutSubscriptionsRequest,
+        count: usize,
+        synced: bool,
+        error: Option<&str>,
+    ) -> Result<(), NodeError> {
+        let topic = request
+            .replace_topic
+            .as_deref()
+            .expect("topic-scoped pushdown");
+        let db = self.db();
+        let rows = db.events().list_upstream_pushdowns(Some(peer))?;
+        if synced && request.subscriptions.is_empty() {
+            for row in rows.into_iter().filter(|r| r.topic == topic) {
+                db.events().delete_upstream_pushdown(&row.id)?;
+            }
+            return Ok(());
+        }
+        // Cache IDs include the peer; wire IDs are scoped by the authenticated server caller.
+        let cache_prefix = sha256_hex(format!("{peer}\0{topic}").as_bytes());
+        for index in 0..request.subscriptions.len().max(1) {
+            let shard = request.subscriptions.get(index);
+            let id = format!("pd-cache:{cache_prefix}:{index}");
+            db.events().upsert_upstream_pushdown(
+                &UpstreamPushdownInput {
+                    id: id.clone(),
+                    peer_id: peer.into(),
+                    topic: topic.into(),
+                    shard_index: index as i64,
+                    filters_json: serde_json::to_string(
+                        &shard.map(|s| s.filters.as_slice()).unwrap_or_default(),
+                    )?,
+                    coalesce_seconds: shard.map_or(0, |s| s.coalesce_seconds),
+                    local_sub_count: count,
+                },
+                now_ms(),
+            )?;
+            if synced {
+                db.events().mark_pushdown_synced(&id, now_ms())?;
+            } else {
+                db.events().mark_pushdown_pending(&id, now_ms())?;
+                if let Some(error) = error {
+                    db.events().mark_pushdown_error(&id, error, now_ms())?;
+                }
+            }
+        }
+        for row in rows.into_iter().filter(|r| {
+            r.topic == topic && r.shard_index >= request.subscriptions.len().max(1) as i64
+        }) {
+            db.events().delete_upstream_pushdown(&row.id)?;
+        }
+        Ok(())
+    }
+
+    async fn put_stream_pushdown(
+        &self,
+        peer: &str,
+        request: &PutSubscriptionsRequest,
+    ) -> Result<PutSubscriptionsResponse, NodeError> {
+        let link = self.require_peer_link(peer).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            link.put_subscriptions(request),
+        )
+        .await
+        .map_err(|_| NodeError::Http("subscription sync timed out".into()))?
+    }
+
+    async fn sync_remote_topic_locked(&self, peer: &str, topic: &str) -> Result<(), NodeError> {
+        let subs = self.remote_topic_subscriptions(peer, topic)?;
+        let request = pushdown_request(topic, &subscriptions_for_pushdown(&subs));
+        self.record_pushdown_state(peer, &request, subs.len(), false, None)?;
+        let result = self.put_stream_pushdown(peer, &request).await.map(|_| ());
+        self.record_pushdown_state(
+            peer,
+            &request,
+            subs.len(),
+            result.is_ok(),
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+        )?;
+        result
+    }
+
+    /// Rebuilds topic pushdowns from accepted local intent after authenticated connection/reconnect.
+    pub async fn reconcile_stream_subscriptions(&self, peer: &str) -> Result<(), NodeError> {
+        let _guard = self.stream_subscription_lock.lock().await;
+        let topics: BTreeSet<String> = {
             let db = self.db();
             db.events()
                 .list_subscriptions(None)?
                 .into_iter()
-                .filter(|s| s.origin_node == origin_node_str && s.topic == topic_str)
-                .map(|s| LocalSubscription {
-                    filters: s.filters.iter().map(store_filter_to_proto).collect(),
-                    coalesce_seconds: s.coalesce_seconds.max(0) as u32,
-                })
+                .filter(|s| s.origin_node == peer)
+                .map(|s| s.topic)
+                .chain(
+                    db.events()
+                        .list_upstream_pushdowns(Some(peer))?
+                        .into_iter()
+                        .map(|p| p.topic),
+                )
                 .collect()
         };
-
-        let plan = compile_upstream_pushdown(&topic_str, &local_subs_for_topic);
-        let shard_count = plan.shards.len();
-
-        // Persist upstream_pushdowns locally.
-        {
-            let db = self.db();
-            for (idx, shard) in plan.shards.iter().enumerate() {
-                let filters_json = serde_json::to_string(&shard.filters)?;
-                db.events().upsert_upstream_pushdown(
-                    &UpstreamPushdownInput {
-                        id: shard.id.clone(),
-                        peer_id: origin_node_str.clone(),
-                        topic: topic_str.clone(),
-                        shard_index: idx as i64,
-                        filters_json,
-                        coalesce_seconds: i64::from(shard.coalesce_seconds),
-                        local_sub_count: local_subs_for_topic.len(),
-                    },
-                    now,
-                )?;
-            }
-            // Remove stale shards if shard count shrank.
-            for existing in db
-                .events()
-                .list_upstream_pushdowns(Some(&origin_node_str))?
-            {
-                if existing.topic == topic_str && (existing.shard_index as usize) >= shard_count {
-                    let _ = db.events().delete_upstream_pushdown(&existing.id);
-                }
+        let mut error = None;
+        for topic in topics {
+            if let Err(err) = self.sync_remote_topic_locked(peer, &topic).await {
+                error = Some(err);
             }
         }
+        error.map_or(Ok(()), Err)
+    }
 
-        // Sync compiled pushdown shards to remote peer via `PUT /v1/subscriptions`.
-        let link = self.require_peer_link(&origin_node_str).await?;
-        let wire_subs: Vec<SubscriptionInputWire> = plan
-            .shards
+    pub(crate) async fn retry_pending_stream_subscriptions(&self, peer: &str) {
+        let pending = self
+            .db()
+            .events()
+            .list_upstream_pushdowns(Some(peer))
+            .unwrap_or_default()
             .iter()
-            .map(|shard| SubscriptionInputWire {
-                id: shard.id.clone(),
-                topic: topic_str.clone(),
-                filters: shard.filters.clone(),
-                coalesce_seconds: i64::from(shard.coalesce_seconds),
-                max_batch_age_ms: None,
-                max_wakes_per_hour: None,
-                mode: DeliveryMode::Full,
-            })
-            .collect();
-
-        let sync_res = link
-            .put_subscriptions(&PutSubscriptionsRequest {
-                subscriptions: wire_subs,
-                replace_topic: Some(topic_str.clone()),
-            })
+            .any(|p| p.synced_at.is_none() || p.last_error.is_some());
+        if pending {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.reconcile_stream_subscriptions(peer),
+            )
             .await;
+        }
+    }
 
-        match sync_res {
-            Ok(resp) => {
-                let synced_at = now_ms();
-                let db = self.db();
-                for shard in &plan.shards {
-                    let _ = db.events().mark_pushdown_synced(&shard.id, synced_at);
-                }
-                Ok(SubscribeResult {
-                    subscription,
-                    origin_node: origin_node_str,
-                    topic: topic_str,
-                    diagnostics: resp.diagnostics,
-                    pushdown_shards: shard_count,
-                })
-            }
-            Err(err) => {
-                let err_at = now_ms();
-                let err_msg = err.to_string();
-                let db = self.db();
-                for shard in &plan.shards {
-                    let _ = db.events().mark_pushdown_error(&shard.id, &err_msg, err_at);
-                }
-                Err(err)
+    /// Deletes owned local intent before reconciling upstream. Offline withdrawals remain durable.
+    pub async fn unsubscribe_session_stream(
+        &self,
+        session: &str,
+        id: &str,
+    ) -> Result<bool, NodeError> {
+        let _guard = self.stream_subscription_lock.lock().await;
+        let previous = self.db().events().get_subscription(id)?;
+        if let Some(sub) = previous.as_ref().filter(|sub| {
+            sub.subscriber == session
+                && sub.origin_node != self.config.node_id.as_str()
+                && sub.origin_node != LOCAL_NODE_ID
+        }) {
+            // Write the withdrawal marker first so a crash after deletion cannot forget it.
+            self.record_pushdown_state(
+                &sub.origin_node,
+                &PutSubscriptionsRequest {
+                    subscriptions: Vec::new(),
+                    replace_topic: Some(sub.topic.clone()),
+                },
+                0,
+                false,
+                None,
+            )?;
+        }
+        let removed = self
+            .db()
+            .events()
+            .delete_subscription_for_subscriber(id, session)?;
+        if let Some(sub) = previous.filter(|_| removed) {
+            if sub.origin_node != self.config.node_id.as_str() && sub.origin_node != LOCAL_NODE_ID {
+                let _ = self
+                    .sync_remote_topic_locked(&sub.origin_node, &sub.topic)
+                    .await;
+            } else if let Some(adapter) = self
+                .github_public_adapter()
+                .filter(|a| a.topic() == sub.topic)
+            {
+                self.sync_github_public_subscriptions(&adapter).await?;
             }
         }
+        Ok(removed)
     }
 
     /// Builds the local `TopicCatalogEntry` snapshot for `diagnose_subscription`.
@@ -1217,4 +1393,55 @@ impl UnifiedNode {
         self.notify_scheduler();
         Ok(())
     }
+}
+
+fn subscriptions_for_pushdown(subs: &[Subscription]) -> Vec<LocalSubscription> {
+    subs.iter()
+        .map(|s| LocalSubscription {
+            filters: s.filters.iter().map(store_filter_to_proto).collect(),
+            coalesce_seconds: s.coalesce_seconds.max(0) as u32,
+        })
+        .collect()
+}
+
+fn pushdown_request(topic: &str, subs: &[LocalSubscription]) -> PutSubscriptionsRequest {
+    PutSubscriptionsRequest {
+        subscriptions: compile_upstream_pushdown(topic, subs)
+            .shards
+            .into_iter()
+            .map(|shard| SubscriptionInputWire {
+                id: shard.id,
+                topic: topic.into(),
+                filters: shard.filters,
+                coalesce_seconds: i64::from(shard.coalesce_seconds),
+                max_batch_age_ms: None,
+                max_wakes_per_hour: None,
+                mode: DeliveryMode::Full,
+            })
+            .collect(),
+        replace_topic: Some(topic.into()),
+    }
+}
+
+fn reject_subscription_diagnostics(
+    diagnostics: &[SubscriptionDiagnostic],
+) -> Result<(), NodeError> {
+    if let Some(first) = diagnostics
+        .iter()
+        .find(|d| d.severity == DiagnosticSeverity::Error)
+    {
+        Err(NodeError::SubscriptionRejected {
+            detail: first.message.clone(),
+            diagnostics: diagnostics.to_vec(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn transient_subscription_error(error: &NodeError) -> bool {
+    matches!(
+        error,
+        NodeError::Http(_) | NodeError::Io(_) | NodeError::NotFound(_)
+    ) || matches!(error, NodeError::RemoteProblem(problem) if problem.status == 429 || problem.status >= 500)
 }

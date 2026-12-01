@@ -233,6 +233,7 @@ pub struct UnifiedNode {
     peer_links: RwLock<HashMap<String, Arc<PeerLink>>>,
     sse_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     peer_reconcile_lock: tokio::sync::Mutex<()>,
+    stream_subscription_lock: tokio::sync::Mutex<()>,
     inbox_tx: broadcast::Sender<String>,
     local_inbox_tx: broadcast::Sender<String>,
     kv_metadata_tx: watch::Sender<()>,
@@ -370,6 +371,7 @@ impl UnifiedNode {
             peer_links: RwLock::new(HashMap::new()),
             sse_tasks: Mutex::new(HashMap::new()),
             peer_reconcile_lock: tokio::sync::Mutex::new(()),
+            stream_subscription_lock: tokio::sync::Mutex::new(()),
             inbox_tx,
             local_inbox_tx,
             kv_metadata_tx: watch::channel(()).0,
@@ -2006,6 +2008,10 @@ impl UnifiedNode {
             self.learn_routes_from_handles(peer_id, &resp.handles);
         }
 
+        // A successful authenticated link restores accepted stream intent, including pending
+        // offline updates/withdrawals. Failure stays durable for reconnect/reconciliation retries.
+        let _ = self.reconcile_stream_subscriptions(peer_id).await;
+
         // Spawn (or replace) background SSE `/v1/inbox` worker for this peer.
         let worker = spawn_sse_worker(
             Arc::clone(self),
@@ -2211,9 +2217,15 @@ impl UnifiedNode {
                 }
             }
         }
-        warnings.sort();
-
         let connected_peers = self.connected_peer_ids().await;
+        for peer in &connected_peers {
+            if let Err(error) = self.reconcile_stream_subscriptions(peer).await {
+                warnings.push(format!(
+                    "Peer '{peer}' stream subscriptions pending: {error}"
+                ));
+            }
+        }
+        warnings.sort();
         PeerReconcileReport {
             active_peers: connected_peers.len(),
             added,

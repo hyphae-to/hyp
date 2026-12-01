@@ -1158,6 +1158,14 @@ pub fn spawn_sse_worker(
                     // Promptly wake local peer inbox & scheduler on link connect/reconnect.
                     node.notify_peer_inbox(link.peer_id());
                     node.notify_scheduler();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        node.reconcile_stream_subscriptions(link.peer_id()),
+                    )
+                    .await;
+                    let mut subscription_retry = tokio::time::interval(Duration::from_secs(30));
+                    subscription_retry
+                        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     let mut body = resp.into_body();
                     let mut parser = SseParser::new();
 
@@ -1178,6 +1186,10 @@ pub fn spawn_sse_worker(
                                 auth_backoff_ms = SSE_AUTH_INITIAL_BACKOFF_MS;
                                 wake_triggered = true;
                                 break;
+                            }
+                            _ = subscription_retry.tick() => {
+                                node.retry_pending_stream_subscriptions(link.peer_id()).await;
+                                continue;
                             }
                             frame = body.frame() => frame,
                         };
