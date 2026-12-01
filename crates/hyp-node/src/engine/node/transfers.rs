@@ -240,7 +240,7 @@ impl UnifiedNode {
         let expires_at = parse_rfc3339_millis(&parsed.expires_at)?;
         let now = now_ms();
 
-        // Persist recipient binding atomically with the blob; conflicting retries cannot retarget it.
+        // Persist the recipient atomically with the blob so conflicting retries cannot retarget it.
         let submit_res = {
             let db = self.db();
             db.transfers().submit(

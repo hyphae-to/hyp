@@ -350,7 +350,7 @@ fn transfer_recipient_migration_preserves_legacy_handle_and_node_addressing() {
             .to_handle,
         None
     );
-    // The durable/wire record, not later changes to the legacy hint, owns routing.
+    // Changes to the legacy hint after migration leave the durable recipient intact.
     db.local()
         .set_metadata("transfer_handle:addressed", "bystander")
         .unwrap();

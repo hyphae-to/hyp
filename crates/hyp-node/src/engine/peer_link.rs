@@ -25,7 +25,7 @@ use hyp_crypto::{NodeIdentityKeys, OkpJwk as CryptoOkpJwk, SignedPayload};
 use hyp_proto::address::NodeId;
 use hyp_proto::cloudevent::CloudEvent as ProtoCloudEvent;
 use hyp_proto::filter::{Filter as ProtoFilter, SubscriptionDiagnostic};
-use hyp_proto::manifest::{NegotiatedSession, SignedNodeManifest};
+use hyp_proto::manifest::{CapabilityToken, NegotiatedSession, SignedNodeManifest};
 use hyp_store::{
     AckOutcome, ChannelEpoch, DeliveryMode, DueBatch, HandleRecord, IngestResult, KvDeleteResult,
     KvEntry, KvEpoch, MessageRecord, PostChannelResult, Subscription, TransferRecord, WriteModel,
@@ -1059,8 +1059,17 @@ impl PeerLink {
         last_event_id: Option<&str>,
         cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<Response<Incoming>, NodeError> {
-        // Older relays ignore the query; current relays require it for handle-addressed offers.
-        let mut req = self.build_request(Method::GET, "/v1/inbox?transfer_handle=1", None, None)?;
+        let accepts_transfer_handles = self.negotiated().is_some_and(|session| {
+            session
+                .shared_capabilities
+                .contains(&CapabilityToken::TransferHandleV1)
+        });
+        let path = if accepts_transfer_handles {
+            "/v1/inbox?transfer_handle=1"
+        } else {
+            "/v1/inbox"
+        };
+        let mut req = self.build_request(Method::GET, path, None, None)?;
         req.headers_mut()
             .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         if let Some(id) = last_event_id {
