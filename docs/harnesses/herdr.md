@@ -33,3 +33,9 @@ See [Troubleshooting](../operations/troubleshooting.md) if pills stay blank or a
 ## Builder status in Shared KV
 
 The optional Herdr status publisher follows the native event stream and exposes one stable status key per selected builder session. See the [publisher setup and access controls](../../plugins/herdr-status/README.md).
+
+Custom layouts on Herdr 0.1.18 can use a dedicated `hyphae-panel` column containing
+`hyphae`, alongside the existing Files/Changes `panel`. Pills prefer that column;
+closing it leaves Files/Changes visible. An optional user shortcut action is
+`layout.toggle:hyphae-panel`; installers preserve existing shortcuts. See the
+[dedicated column example](../../plugins/herdr-mod/README.md#dedicated-hyphae-column-herdr-0118).

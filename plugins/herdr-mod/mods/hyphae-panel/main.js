@@ -1,6 +1,6 @@
 // Expandable Hyphae Thread Inspector for Herdr.
 //
-// Works cleanly in all 3 mount modes:
+// Supports dedicated columns as well as these mount modes:
 //   1. Right-side `panel-body` stack child (beside Files & Changes)
 //   2. Floating persistent window overlay (`cmd-shift-h` or `hyphae-pane` pill click)
 //   3. Split or tab mod pane (`pane.split { mod: "hyphae-panel" }`)
@@ -31,7 +31,8 @@ import {
 import {
   createHyphaeClient,
   executeSessionControl,
-  findLayoutNode,
+  resolveHyphaeDock,
+  hyphaeCloseTarget,
   formatRelativeAge,
   getEffectiveQuarantinedCount,
   qualifyChannelTarget,
@@ -171,8 +172,7 @@ export default class HyphaePanel extends View {
   ensureDockPanelRegistered() {
     if (checking() || this.panelsRegistered) return;
     if (props()?.overlay) return;
-    const body = findLayoutNode(layout(), "panel-body");
-    if (!body || !findLayoutNode(body, "hyphae")) return;
+    if (!resolveHyphaeDock(layout())?.stack) return;
     const current = shared("workspace.panels");
     const list = Array.isArray(current) ? current : ["files", "changes"];
     if (!list.includes("hyphae")) {
@@ -333,14 +333,11 @@ export default class HyphaePanel extends View {
   }
 
   closePanel() {
-    const overlayId = props()?.overlay;
-    if (overlayId) {
-      closeOverlay(overlayId);
-      return;
-    }
-    const panel = findLayoutNode(layout(), "panel");
-    if (panel) {
-      run("layout.hide", { id: "panel" });
+    const target = hyphaeCloseTarget(layout(), props()?.overlay);
+    if (target?.overlay) {
+      closeOverlay(target.overlay);
+    } else if (target?.panel) {
+      run("layout.hide", { id: target.panel });
     }
   }
 
@@ -372,9 +369,7 @@ export default class HyphaePanel extends View {
 
   renderHeader(t, target, _cx) {
     const entry = target.entry;
-    const isOverlay = Boolean(props()?.overlay);
-    const hasDockPanel = Boolean(findLayoutNode(layout(), "panel-body") && findLayoutNode(layout(), "hyphae"));
-    const canClose = isOverlay || hasDockPanel;
+    const canClose = Boolean(hyphaeCloseTarget(layout(), props()?.overlay));
 
     const handleLabel = entry?.handle
       ? `@${sanitizeUiText(entry.handle, 28)}`

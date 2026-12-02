@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import moduleApi from "node:module";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -515,7 +517,8 @@ test("U5: multiple pane clients sharing shared() deduplicate in-flight remote SS
 });
 
 test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay clicks", async () => {
-  const calls = { setShared: [], run: [], openOverlay: [] };
+  const calls = { setShared: [], run: [], openOverlay: [], closeOverlay: [] };
+  let mockProps = {};
   let mockLayout = {
     id: "root",
     children: [
@@ -556,6 +559,7 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
               });
               return proxy;
             }
+            export class View {}
             export const div = () => makeEl("div");
             export const svg = (p) => makeEl("svg", { path: p });
             export const image = (p) => makeEl("image", { path: p });
@@ -569,6 +573,10 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
           source: `
             import { div } from "gpui-kit";
             export const h_flex = () => div();
+            export const v_flex = () => div();
+            export const InputState = {};
+            export const Input = {};
+            export const ScrollHandle = {};
           `,
         };
       }
@@ -578,6 +586,18 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
           shortCircuit: true,
           source: `
             export const layout = () => globalThis.__hyphaeTestMock.getLayout();
+            export const props = () => globalThis.__hyphaeTestMock.getProps();
+            export const closeOverlay = (id) => globalThis.__hyphaeTestMock.calls.closeOverlay.push(id);
+            export const shared = () => ["files", "changes"];
+            export const checking = () => false;
+            export const focused = () => null;
+            export const terminals = () => [];
+            export const theme = () => ({});
+            export const home = () => "/unused";
+            export const readTextFile = () => null;
+            export const watchFolder = () => null;
+            export const exec = () => null;
+            export const nextCommand = () => null;
             export const run = (cmd, args) => globalThis.__hyphaeTestMock.calls.run.push({ cmd, args });
             export const openOverlay = (spec) => globalThis.__hyphaeTestMock.calls.openOverlay.push(spec);
             export const setShared = (k, v) => globalThis.__hyphaeTestMock.calls.setShared.push({ k, v });
@@ -590,6 +610,7 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
 
   globalThis.__hyphaeTestMock = {
     getLayout: () => mockLayout,
+    getProps: () => mockProps,
     calls,
   };
 
@@ -651,6 +672,131 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
     assert.equal(calls.run.length, 2);
     assert.deepEqual(calls.run[0], { cmd: "layout.select", args: { stack: "panel-body", child: "hyphae" } });
     assert.deepEqual(calls.run[1], { cmd: "layout.show", args: { id: "panel" } });
+
+    const { default: HyphaePanel } = await import("../mods/hyphae-panel/main.js");
+    const panelView = new HyphaePanel();
+    const findElement = (el, id) => {
+      if (!el || typeof el !== "object") return null;
+      if (el.props.id?.[0] === id) return el;
+      for (const child of el.children) {
+        const found = findElement(child, id);
+        if (found) return found;
+      }
+      return null;
+    };
+    const headerClose = () => findElement(panelView.renderHeader(theme, {}, {}), "hyphae-close");
+    const resetCalls = () => Object.values(calls).forEach((list) => { list.length = 0; });
+    const clickPill = () => el.handlers.click({}, { stop_propagation() {} });
+    const legacy = mockLayout.children[0];
+    const body = legacy.children[0];
+    const dedicated = { id: "hyphae-panel", hidden: true, children: [
+      { id: "wrapper", children: [{ id: "hyphae", content: { mod: "hyphae-panel" } }] },
+    ] };
+    // A valid dedicated column wins even if a legacy Hyphae tab is also present.
+    mockLayout.children.push(dedicated);
+    for (const active of ["files", "changes"]) {
+      body.active = active;
+      legacy.hidden = false;
+      dedicated.hidden = true;
+      resetCalls();
+      clickPill();
+      assert.deepEqual(calls.run, [{ cmd: "layout.show", args: { id: "hyphae-panel" } }]);
+      assert.equal(calls.setShared[0].v.sessionId, "claude:1");
+      assert.equal(calls.setShared[0].v.terminal, "maple-relay/t4g");
+      assert.equal(calls.setShared[0].v.pinned, true);
+      dedicated.hidden = false; // Apply the host command before rendering/closing.
+      resetCalls();
+      headerClose().handlers.click();
+      assert.deepEqual(calls.run, [{ cmd: "layout.hide", args: { id: "hyphae-panel" } }]);
+      assert.equal(body.active, active);
+      assert.equal(legacy.hidden, false, `${active} remains visible`);
+    }
+    resetCalls();
+    clickPill();
+    assert.deepEqual(calls.run, [], "already visible dedicated column only updates target");
+    panelView.panelsRegistered = false;
+    panelView.ensureDockPanelRegistered();
+    assert.equal(panelView.panelsRegistered, false, "dedicated column does not register in legacy workspace.panels");
+
+    mockProps = { overlay: "floating-id" };
+    resetCalls();
+    headerClose().handlers.click();
+    assert.deepEqual(calls.closeOverlay, ["floating-id"]);
+    assert.deepEqual(calls.run, [], "floating overlay closes before a visible dock");
+    mockProps = {};
+
+    mockLayout.children.pop();
+    for (const active of ["files", "changes"]) {
+      body.active = active;
+      legacy.hidden = false;
+      resetCalls();
+      assert.equal(headerClose(), null, `no close affordance for inactive Hyphae beside ${active}`);
+      panelView.closePanel();
+      assert.deepEqual(calls.run, [], `close cannot hide ${active}`);
+      clickPill();
+      assert.deepEqual(calls.run, [{ cmd: "layout.select", args: { stack: "panel-body", child: "hyphae" } }]);
+      body.active = "hyphae";
+      resetCalls();
+      headerClose().handlers.click();
+      assert.deepEqual(calls.run, [{ cmd: "layout.hide", args: { id: "panel" } }]);
+    }
+    resetCalls();
+    panelView.ensureDockPanelRegistered();
+    assert.deepEqual(calls.setShared, [{ k: "workspace.panels", v: ["files", "changes", "hyphae"] }]);
+    mockProps = { overlay: "legacy-overlay" };
+    resetCalls();
+    headerClose().handlers.click();
+    assert.deepEqual(calls.closeOverlay, ["legacy-overlay"]);
+    assert.deepEqual(calls.run, []);
+    mockProps = {};
+
+    legacy.hidden = true;
+    resetCalls();
+    assert.equal(headerClose(), null, "hidden legacy dock has no close affordance");
+    panelView.closePanel();
+    assert.deepEqual(calls.run, []);
+
+    // A dedicated column may itself host the shared panel-body stack.
+    // Only that actual host stack should be selected/registered.
+    body.id = "files-body";
+    body.active = "changes";
+    const dedicatedBody = { id: "panel-body", active: "other", children: [{ id: "hyphae" }] };
+    dedicated.children = [dedicatedBody];
+    dedicated.hidden = true;
+    mockLayout.children.push(dedicated);
+    resetCalls();
+    clickPill();
+    assert.deepEqual(calls.run, [
+      { cmd: "layout.select", args: { stack: "panel-body", child: "hyphae" } },
+      { cmd: "layout.show", args: { id: "hyphae-panel" } },
+    ]);
+    panelView.panelsRegistered = false;
+    resetCalls();
+    panelView.ensureDockPanelRegistered();
+    assert.deepEqual(calls.setShared, [{ k: "workspace.panels", v: ["files", "changes", "hyphae"] }]);
+    dedicated.hidden = false;
+    dedicatedBody.active = "hyphae";
+    headerClose().handlers.click();
+    assert.deepEqual(calls.run, [{ cmd: "layout.hide", args: { id: "hyphae-panel" } }]);
+    assert.equal(body.active, "changes");
+    mockLayout.children.pop();
+    body.id = "panel-body";
+    legacy.hidden = false;
+
+    // Neither a similarly named empty column nor a Hyphae node in another
+    // subtree grants ownership of Files/Changes (or a close button).
+    body.children = [{ id: "files" }, { id: "changes" }];
+    mockLayout.children.push({ id: "hyphae-panel", children: [] }, { id: "hyphae" });
+    resetCalls();
+    assert.equal(headerClose(), null);
+    panelView.closePanel();
+    clickPill();
+    assert.deepEqual(calls.run, []);
+    assert.equal(calls.openOverlay.length, 1);
+    mockProps = { overlay: "standalone" };
+    headerClose().handlers.click();
+    assert.deepEqual(calls.closeOverlay, ["standalone"]);
+
   } finally {
     delete globalThis.__hyphaeTestMock;
     hooks.deregister();
@@ -787,3 +933,54 @@ test("snapshot clients agree on metadata, envelope failures, and path precedence
   assert.deepEqual(claude.resolveUiStateCandidates(home, null, config), paths);
   assert.deepEqual(opencode.resolveUiStateCandidates(home, null, config), paths);
 });
+
+for (const backend of ["node", "python3"]) {
+  test(`standalone installer preserves dedicated layouts and shortcuts (${backend})`, {
+    skip: process.platform === "win32" || (backend === "python3" && !fs.existsSync("/usr/bin/python3")),
+  }, () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "hyphae-herdr-installer-"));
+    try {
+      const bin = path.join(temp, backend + "-bin");
+      fs.mkdirSync(bin);
+      for (const command of ["dirname", "mkdir", "rm", "cp"]) {
+        const source = [`/bin/${command}`, `/usr/bin/${command}`].find((p) => fs.existsSync(p));
+        fs.symlinkSync(source, path.join(bin, command));
+      }
+      const runtime = backend === "node" ? process.execPath : "/usr/bin/python3";
+      fs.symlinkSync(runtime, path.join(bin, backend));
+      for (const header of ["hyphae-pane", "custom-pane"]) {
+        const home = path.join(temp, backend, header);
+        fs.mkdirSync(path.join(home, "layouts"), { recursive: true });
+        const layout = JSON.stringify({ id: "root", children: [
+          { id: "main", content: { tab: "active", pane: { header: { content: { mod: header } } } } },
+          { id: "panel", hidden: false, children: [{ id: "panel-body", active: "changes", children: [
+            { id: "files" }, { id: "changes" },
+          ] }] },
+          { id: "hyphae-panel", hidden: true, children: [{ id: "wrapper", children: [
+            { id: "hyphae", type: "block", content: { mod: "hyphae-panel" } },
+          ] }] },
+        ] }, null, 2);
+        const layoutPath = path.join(home, "layouts", "custom.json");
+        fs.writeFileSync(layoutPath, layout);
+        const shared = JSON.stringify({ layout: "custom", "sidebar.width": 280 });
+        fs.writeFileSync(path.join(home, "shared.json"), shared);
+        const keys = { global: { "cmd-shift-h": "layout.toggle:hyphae-panel", "cmd-t": "tab.new" } };
+        fs.writeFileSync(path.join(home, "keys.json"), JSON.stringify(keys));
+        for (let update = 0; update < 2; update++) {
+          const result = spawnSync("/bin/sh", [path.join(MOD_ROOT, "scripts/install.sh"),
+            "--herdr-home", home, "--skip-check"], {
+            env: { PATH: bin, HOME: temp }, encoding: "utf8",
+          });
+          assert.equal(result.status, 0, `${backend}: ${result.stdout} ${result.stderr}`);
+          assert.equal(fs.readFileSync(layoutPath, "utf8"), layout);
+          assert.equal(fs.readFileSync(path.join(home, "shared.json"), "utf8"), shared);
+          assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, "keys.json"), "utf8")), keys);
+          assert.equal(fs.readFileSync(path.join(home, "mods/hyphae-pane/pill.js"), "utf8"),
+            fs.readFileSync(path.join(MOD_ROOT, "mods/hyphae-pane/pill.js"), "utf8"));
+        }
+      }
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+}
