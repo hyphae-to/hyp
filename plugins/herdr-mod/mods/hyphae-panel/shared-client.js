@@ -408,14 +408,10 @@ export function formatRelativeAge(tsMs, nowMs = Date.now()) {
  * Builds deterministic `hyp session <subcmd>` CLI argv for local or remote quick controls.
  */
 export function buildSessionControlArgs(action, target, payload = {}) {
-  const targetArgs = [];
-  if (target?.rawTid) {
-    targetArgs.push("--herdr-terminal", String(target.rawTid));
-  } else if (target?.sessionId) {
-    targetArgs.push("--session", String(target.sessionId));
-  } else if (target?.handle) {
-    targetArgs.push("--handle", String(target.handle));
-  }
+  // The inspector already validated terminal incarnation and native ownership.
+  // Resolving the terminal again can select a different session's wake metadata.
+  if (!target?.sessionId) throw new Error("No active Hyphae session selected.");
+  const targetArgs = ["--session", String(target.sessionId)];
 
   const pushPositional = (arr, val) => {
     const s = String(val);

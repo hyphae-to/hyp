@@ -34,7 +34,7 @@ Live per-pane Hyphae mesh status pills in every Herdr terminal header paired wit
 - `mods/hyphae-panel/`: `mod.json`, `main.js`, `shared-client.js`, `kv-view.js`, `ui-snapshot.js`, `hyphae.svg`.
 - `keys.json`: `{ "global": { "cmd-shift-h": "mod.open:hyphae-panel" } }`.
 - Herdr APIs: `panes`, `focused`, `terminals`, `layout`, `props`, `run`, `theme`, `home`, `readTextFile`, `watchFolder`, `exec`, `openOverlay`, `closeOverlay`, `shared`, `setShared`, `checking`, `nextCommand`.
-- External CLI invoked on user quick-control clicks (and remote machine refresh): `hyp inspect --all --json` and `hyp session focus|mute|unmute|rule|unsubscribe|leave --herdr-terminal <tid> --json`.
+- External CLI invoked on user quick-control clicks (and remote machine refresh): `hyp inspect --all --json` and `hyp session focus|mute|unmute|rule|unsubscribe|leave --session <validated-native-session-id> --json`.
 
 ### Composing `pill.js` into a custom pane header
 

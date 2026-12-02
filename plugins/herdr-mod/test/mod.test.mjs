@@ -166,6 +166,35 @@ for (const surface of ["hyphae-pane", "hyphae-panel"]) {
     assert.equal(resolve(snapshot, "t-old", 1000), null);
   });
 
+  test(`${surface}: quick controls retain the validated display session over a stale terminal claimant`, async () => {
+    const { resolveSessionForTerminal: resolve, executeSessionControl: execute } =
+      await import(`../mods/${surface}/shared-client.js`);
+    // Reuse the reviewer's conflicting display/wake fixture. A legacy terminal
+    // selector would choose the more recently seen stale native session.
+    const native = { sessionId: "claude:concurrent", herdrTerminalId: "t-old", herdrCreatedMs: 1000,
+      herdrTerminals: [{ terminalId: "t-new", createdMs: 2000 }] };
+    const stale = { sessionId: "claude:stale-control", herdrTerminalId: "t-new", herdrCreatedMs: 1,
+      lastSeen: 99999 };
+    const snapshot = { sessions: [native, stale], byHerdrTerminal: { "t-new": native.sessionId } };
+    const entry = resolve(snapshot, "t-new", 2000);
+    assert.equal(entry, native);
+    const calls = [];
+    const host = { exec: async (...args) => { calls.push(args); return { code: 0, stdout: '{"ok":true}' }; } };
+    for (const machine of [null, "remote-host"]) {
+      await execute(host, "focus", { rawTid: "t-new", sessionId: entry.sessionId, machine }, { enabled: true });
+      const [command, args, opts] = calls.at(-1);
+      assert.equal(command, "hyp");
+      assert.deepEqual(args, ["session", "focus", "--session", native.sessionId, "on", "--json"]);
+      assert.equal(opts.on ?? null, machine);
+    }
+    for (const target of [null, {}, { rawTid: "t-new" }, { handle: "stale-control" }]) {
+      await assert.rejects(execute(host, "focus", target, { enabled: true }), /session/i);
+    }
+    assert.equal(calls.length, 2, "unresolved controls never invoke the CLI or fall back to caller identity");
+    assert.equal(native.herdrTerminalId, "t-old");
+    assert.equal(native.herdrCreatedMs, 1000);
+  });
+
   test(`${surface}: terminal reuse and machine collisions fail closed`, async () => {
     const { resolveSessionForTerminal: resolve, createHyphaeClient: create } =
       await import(`../mods/${surface}/shared-client.js`);
@@ -211,8 +240,10 @@ test("panel selection cannot bypass terminal incarnation or native-session ambig
         "hyphae-target:herdr": `
           export const focused=()=>({terminal:'remote-host/t1'}), terminals=()=>[],
             layout=()=>null, props=()=>null, run=()=>null, theme=()=>null, home=()=>null,
-            readTextFile=()=>null, watchFolder=()=>null, exec=()=>null, closeOverlay=()=>null,
-            shared=()=>null, setShared=()=>null, checking=()=>true, nextCommand=()=>null;
+            readTextFile=()=>null, watchFolder=()=>null, closeOverlay=()=>null,
+            shared=()=>null, setShared=()=>null, checking=()=>false, nextCommand=()=>null;
+          export const calls=[];
+          export const exec=async (...args)=>{calls.push(args); return {code:0, stdout:'{"ok":true}'};};
         `,
       };
       if (sources[url]) return { format: "module", shortCircuit: true, source: sources[url] };
@@ -228,9 +259,31 @@ test("panel selection cannot bypass terminal incarnation or native-session ambig
     const snapshot = { daemon: { online: true }, sessions: [{ sessionId: "claude:stale", herdrTerminalId: "t1" }] };
     panel.client = { resolveTerminal: () => ({ machine: "remote-host", address: "remote-host/t1", rawTid: "t1", entry: null, snapshot }) };
     assert.equal(panel.resolveTarget().sessionId, null, "a stale pinned selection cannot re-enable session controls");
+    const { calls } = await import("hyphae-target:herdr");
+    const tasks = [];
+    const cx = { notify() {}, spawn(fn) { tasks.push(fn(this)); } };
+    panel.runAction("focus", { enabled: true }, "Focused", cx);
+    assert.equal(tasks.length, 0, "an unresolved terminal must not schedule a control");
+    assert.equal(calls.length, 0);
+    assert.equal(panel.statusError, "No active Hyphae session selected.");
     const entry = { sessionId: "claude:current", herdrTerminals: [{ terminalId: "t1", createdMs: 2000 }] };
     panel.client.resolveTerminal = () => ({ machine: "remote-host", address: "remote-host/t1", rawTid: "t1", entry, snapshot });
     assert.equal(panel.resolveTarget().sessionId, entry.sessionId);
+    panel.client.refreshNow = async () => {};
+    for (const [action, payload] of [
+      ["focus", { enabled: true }], ["mute", { pattern: "*" }],
+      ["unmute", { pattern: "*" }], ["rule", { target: "bob/rev", delivery: "notify" }],
+      ["unsubscribe", { id: "sub_01" }], ["leave", { channel: "#ops" }],
+    ]) {
+      panel.runAction(action, payload, "Done", cx);
+      await tasks.at(-1);
+      const [command, args, opts] = calls.at(-1);
+      assert.equal(command, "hyp");
+      assert.deepEqual(args.slice(0, 4), ["session", action, "--session", entry.sessionId]);
+      assert.equal(args.includes("--herdr-terminal"), false);
+      assert.equal(opts.on, "remote-host", "native session selectors stay scoped to the selected machine");
+      assert.equal(panel.statusError, null);
+    }
   } finally {
     hooks.deregister();
   }
@@ -416,28 +469,28 @@ test("sanitizeUiText, stripControlChars, and qualifyChannelTarget preserve long 
 
 test("buildSessionControlArgs generates exact hyp session CLI argv", () => {
   assert.deepEqual(
-    buildSessionControlArgs("focus", { rawTid: "t4g" }, { enabled: true }),
-    ["session", "focus", "--herdr-terminal", "t4g", "on", "--json"]
+    buildSessionControlArgs("focus", { sessionId: "claude:abc" }, { enabled: true }),
+    ["session", "focus", "--session", "claude:abc", "on", "--json"]
   );
   assert.deepEqual(
-    buildSessionControlArgs("mute", { rawTid: "t4g" }, { pattern: "*", scope: "session" }),
-    ["session", "mute", "--herdr-terminal", "t4g", "--json", "*"]
+    buildSessionControlArgs("mute", { sessionId: "claude:abc" }, { pattern: "*", scope: "session" }),
+    ["session", "mute", "--session", "claude:abc", "--json", "*"]
   );
   assert.deepEqual(
     buildSessionControlArgs("unmute", { sessionId: "claude:abc" }, { pattern: "-weird", scope: "connector" }),
     ["session", "unmute", "--session", "claude:abc", "--scope", "connector", "--json", "--", "-weird"]
   );
   assert.deepEqual(
-    buildSessionControlArgs("rule", { rawTid: "t4g" }, { target: "bob/rev", delivery: "interrupt" }),
-    ["session", "rule", "--herdr-terminal", "t4g", "--json", "bob/rev", "interrupt"]
+    buildSessionControlArgs("rule", { sessionId: "claude:abc" }, { target: "bob/rev", delivery: "interrupt" }),
+    ["session", "rule", "--session", "claude:abc", "--json", "bob/rev", "interrupt"]
   );
   assert.deepEqual(
-    buildSessionControlArgs("unsubscribe", { rawTid: "t4g" }, { id: "sub_01" }),
-    ["session", "unsubscribe", "--herdr-terminal", "t4g", "--json", "sub_01"]
+    buildSessionControlArgs("unsubscribe", { sessionId: "claude:abc" }, { id: "sub_01" }),
+    ["session", "unsubscribe", "--session", "claude:abc", "--json", "sub_01"]
   );
   assert.deepEqual(
-    buildSessionControlArgs("leave", { rawTid: "t4g" }, { channel: "#ops" }),
-    ["session", "leave", "--herdr-terminal", "t4g", "--json", "#ops"]
+    buildSessionControlArgs("leave", { sessionId: "claude:abc" }, { channel: "#ops" }),
+    ["session", "leave", "--session", "claude:abc", "--json", "#ops"]
   );
 });
 
