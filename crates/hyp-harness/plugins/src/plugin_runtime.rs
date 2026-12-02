@@ -422,6 +422,21 @@ fn render_bridge_cloudevent(event: &ProtoCloudEvent) -> String {
         });
 
     if let Some(obj) = obj {
+        // Local bridge delivery stores this rendering, rather than the original data.
+        // Keep mail provenance and unknown-sender trust visible in the agent inbox.
+        if event.event_type == "com.slack.email" {
+            let field = |key| obj.get(key).and_then(Value::as_str).unwrap_or("");
+            return format!(
+                "[email, untrusted:true] channel={} ts={} thread_ts={}\nFrom: {} <{}>\nSubject: {}\n{}",
+                field("channel"),
+                field("ts"),
+                field("thread_ts"),
+                field("email_from_name"),
+                field("email_from"),
+                field("email_subject"),
+                field("text"),
+            );
+        }
         if let Some(text) = obj.get("text").and_then(Value::as_str) {
             let sender = obj
                 .get("from_username")
@@ -441,11 +456,18 @@ fn render_bridge_cloudevent(event: &ProtoCloudEvent) -> String {
                         .map(ToString::to_string)
                 });
 
-            return match (sender, msg_ref) {
+            let rendered = match (sender, msg_ref) {
                 (Some(s), Some(m)) => format!("{s} ({m}): {text}"),
                 (Some(s), None) => format!("{s}: {text}"),
                 (None, Some(m)) => format!("({m}) {text}"),
                 (None, None) => text.to_string(),
+            };
+            return if event.event_type.starts_with("com.slack.message.")
+                && obj.get("untrusted").and_then(Value::as_bool) == Some(true)
+            {
+                format!("[untrusted:true] {rendered}")
+            } else {
+                rendered
             };
         }
     }

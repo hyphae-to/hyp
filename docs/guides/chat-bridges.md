@@ -34,10 +34,10 @@ Capture the returned `data.nodePath` and `data.plugins[0].scriptPath`. For **Tel
 
 ## 3. Configure `plugins[]` in `~/.config/hyphae/node.json`
 
-Use `{ "secret": "<name>" }` for all credentials (plaintext secret-like values in `plugins[].env` trigger a startup warning) and **always configure explicit sender allowlists** (all included bridges drop unauthorized senders fail-closed):
+Use `{ "secret": "<name>" }` for all credentials (plaintext secret-like values in `plugins[].env` trigger a startup warning) and **configure explicit sender allowlists** (Slack can additionally opt specific channels into untrusted ingestion):
 
 - **Telegram:** `TELEGRAM_ALLOWED_USERS` and/or `TELEGRAM_ALLOWED_CHATS` (numeric IDs); set `"targets"` to `["<bot_username>"]` from `data.plugins[0].defaultTarget` (or omit `"targets"` on `id: "telegram"` to auto-resolve the bot's Telegram username via `getMe` at daemon startup, with `"personal"` as fallback)
-- **Slack:** `SLACK_ALLOWLIST_FILE` for named senders and roles, or `SLACK_ALLOWED_USERS` and/or `SLACK_ALLOWED_CHANNELS`. See the [Slack sender and channel rules](../plugins.md#slack-sender-and-channel-allowlists).
+- **Slack:** `SLACK_ALLOWLIST_FILE` for named senders and roles, or `SLACK_ALLOWED_USERS` and/or `SLACK_ALLOWED_CHANNELS`. Optional `open_channels` and `email_channel` in that file enable untrusted channel feeds and incoming email. See the [Slack sender and channel rules](../plugins.md#slack-sender-and-channel-allowlists) and [email setup](../plugins.md#open-channels-and-incoming-email).
 - **WhatsApp:** `WHATSAPP_ALLOWED_NUMBERS`
 
 See the verified, test-checked `plugins[]` JSON example in [docs/plugins.md](../plugins.md#example-plugins-configuration-confighyphaenodejson).

@@ -7,7 +7,7 @@
  *   SLACK_BOT_TOKEN_FILE or SLACK_BOT_TOKEN  - xoxb-... Bot User OAuth token
  *   SLACK_TARGET                             - Target name (defaults to first target in hello)
  *   SLACK_REDACT                             - Set to 1 to redact known secret formats in inbound data
- *   SLACK_ALLOWLIST_FILE                     - Optional JSON allowlist with owner, allowed users and channels
+ *   SLACK_ALLOWLIST_FILE                     - JSON owner/users/channels; optional open_channels and email_channel
  *   SLACK_ALLOWED_USERS                      - Optional comma-separated Slack user IDs allowlist
  *   SLACK_ALLOWED_CHANNELS                   - Optional comma-separated channel IDs allowlist
  *   SLACK_DEFAULT_CHANNEL                    - Optional default channel ID for outbound hyp_send
@@ -46,7 +46,7 @@ function readAllowlist() {
   if (allowlistFile === undefined) return null;
 
   // Never fall back to the environment or a previous snapshot on a failed read.
-  const invalid = () => new Error("SLACK_ALLOWLIST_FILE must be a readable JSON allowlist with owner, allowed users, and channels");
+  const invalid = () => new Error("SLACK_ALLOWLIST_FILE must be a readable JSON allowlist with owner, allowed users, channels, and valid optional open_channels/email_channel");
   let config;
   try {
     if (!statSync(allowlistFile).isFile()) throw invalid();
@@ -73,7 +73,12 @@ function readAllowlist() {
   if (!config.channels.every((id) => typeof id === "string" && /^[CGD][A-Z0-9]+$/.test(id))) {
     throw invalid();
   }
-  return { people, channels: new Set(config.channels) };
+  const channelId = (id) => typeof id === "string" && /^[CGD][A-Z0-9]+$/.test(id);
+  if ((config.open_channels !== undefined &&
+      (!Array.isArray(config.open_channels) || !config.open_channels.every(channelId))) ||
+      (config.email_channel !== undefined && !channelId(config.email_channel))) throw invalid();
+  return { people, channels: new Set(config.channels),
+    openChannels: new Set(config.open_channels ?? []), emailChannel: config.email_channel };
 }
 
 function allowsDm(user, channel, allowlist) {
@@ -360,7 +365,8 @@ function rememberThread(channel, ts) {
 
 function belongsToBot(message) {
   return (typeof botUserId === "string" && botUserId === message?.user) ||
-    (typeof auth.bot_id === "string" && auth.bot_id === message?.bot_id);
+    (typeof auth.bot_id === "string" &&
+      (auth.bot_id === message?.bot_id || auth.bot_id === message?.bot_profile?.id));
 }
 
 async function followsThread(channel, rootTs) {
@@ -441,25 +447,43 @@ async function handleEnvelope(envelope) {
     }
     return;
   }
-  if ((ev.subtype && ev.subtype !== "file_share") || ev.bot_id || ev.bot_profile) return;
+  // Lifecycle notifications must never become new messages, even with email files attached.
+  if (["message_changed", "message_deleted", "message_replied", "channel_join", "group_join",
+    "channel_leave", "group_leave"].includes(ev.subtype)) return;
 
-  const user = ev.user ?? "";
+  const email = Array.isArray(ev.files) ? ev.files.find((file) => file?.filetype === "email") : null;
+  const isBot = Boolean(ev.bot_id || ev.bot_profile || ev.subtype === "bot_message");
+  const user = ev.user ?? ev.bot_id ?? ev.bot_profile?.id ?? "";
   const channel = ev.channel ?? "";
   const ts = ev.ts ?? "";
   if (typeof user !== "string" || typeof channel !== "string" || !channel) return;
   if (redactEnabled) {
     // These provider fields are also used verbatim for routing and event identity.
     const isTimestamp = (value) => typeof value === "string" && /^[0-9]+\.[0-9]+$/.test(value);
-    if (!/^[UW][A-Z0-9]+$/.test(user) || !/^[CGD][A-Z0-9]+$/.test(channel) ||
+    if ((!email && !/^[UWB][A-Z0-9]+$/.test(user)) || !/^[CGD][A-Z0-9]+$/.test(channel) ||
       !isTimestamp(ts) || (ev.thread_ts != null && !isTimestamp(ev.thread_ts))) return;
   }
   const isDm = ev.channel_type === "im" || channel.startsWith("D");
   const allowlist = readAllowlist();
-  const person = allowlist?.people.get(user);
-  if (!admittedSender(user, channel, isDm, allowlist)) return;
+  const isOpen = allowlist?.openChannels.has(channel);
+  // Classify mail before the human/bot gate. Its Slack uploader never speaks for the sender.
+  if (email) {
+    if (!isOpen && channel !== allowlist?.emailChannel) return;
+  } else {
+    if ((ev.subtype && ev.subtype !== "file_share" &&
+        !(isOpen && ["bot_message", "me_message", "thread_broadcast"].includes(ev.subtype))) ||
+        (isBot && !isOpen)) return;
+    if (!isOpen && !admittedSender(user, channel, isDm, allowlist)) return;
+    if (isOpen && !/^[UW][A-Z0-9]+$/.test(user) && !/^B[A-Z0-9]+$/.test(user)) return;
+  }
+  const person = !isBot && !email ? allowlist?.people.get(user) : undefined;
 
   let via = null;
-  if (ev.type === "app_mention") {
+  if (email) {
+    via = "email";
+  } else if (isOpen) {
+    via = "channel";
+  } else if (ev.type === "app_mention") {
     via = "mention";
     if (isTimestamp(ev.thread_ts ?? ts)) rememberThread(channel, ev.thread_ts ?? ts);
   } else if (isDm) {
@@ -493,23 +517,36 @@ async function handleEnvelope(envelope) {
     specversion: "1.0",
     id: `${channel}-${ts}`,
     source: `slack/${teamId}`,
-    type: isDm ? "com.slack.message.im" : "com.slack.message.channel",
+    type: email ? "com.slack.email" : isDm ? "com.slack.message.im" : "com.slack.message.channel",
     subject: `${channel}/${ts}`,
     time: new Date().toISOString(),
     datacontenttype: "application/json",
     data: redactInboundData({
-      user,
-      ...person,
+      ...(email ? {
+        kind: "email", untrusted: true, role: "",
+        email_from: typeof email.from?.[0]?.address === "string" ? email.from[0].address : "",
+        email_from_name: typeof email.from?.[0]?.name === "string" ? email.from[0].name : "",
+        email_subject: typeof email.subject === "string" ? email.subject : "",
+      } : {
+        user, ...person,
+        ...(isOpen && !person ? { untrusted: true, role: "" } : {}),
+      }),
       channel,
       channel_type: isDm ? "dm" : "channel",
       via,
       ts,
       thread_ts: ev.thread_ts ?? null,
-      text,
-      ...(ev.subtype === "file_share" ? { files: fileMetadata(ev.files) } : {}),
+      text: email ? pickNonEmpty(...[email.plain_text, email.preview_plain_text, email.preview]
+        .map((value) => typeof value === "string" ? value : "")) : text,
+      ...(!email && ev.subtype === "file_share" ? { files: fileMetadata(ev.files) } : {}),
     }),
   };
   event.data.text = event.data.text.slice(0, 4000);
+  if (email) {
+    event.data.email_from = event.data.email_from.slice(0, 256);
+    event.data.email_from_name = event.data.email_from_name.slice(0, 256);
+    event.data.email_subject = event.data.email_subject.slice(0, 512);
+  }
   try { await mesh.send(target, event); } catch (error) { seen.delete(dedupKey); throw error; }
 }
 

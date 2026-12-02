@@ -1205,7 +1205,7 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
   const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     const apiResponses = {
-      "/auth.test": { ok: true, user_id: "UBOT", team_id: "TDEMO" },
+      "/auth.test": { ok: true, user_id: "UBOT", bot_id: "BSELF", team_id: "TDEMO" },
       "/apps.connections.open": { ok: true, url: `ws://127.0.0.1:${server.address().port}/ws` },
     };
     if (req.url === "/conversations.history") {
@@ -1303,6 +1303,122 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
 function slackEvent(user, channel, ts, type = "message") {
   return { type, user, channel, ts, text: ts, channel_type: channel.startsWith("D") ? "im" : "channel" };
 }
+
+function slackPolicy(extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "hyp-slack-open-email-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "allowlist.json");
+  const config = { owner: { id: "UOWNER", name: "Fixture Owner" },
+    allowed: [{ id: "UMEMBER", name: "Fixture Member" }], channels: ["COLD", "CMAIL"], ...extra };
+  writeFileSync(file, JSON.stringify(config));
+  return { file, config, write: (value) => writeFileSync(file, JSON.stringify(value)) };
+}
+
+test("Slack open channel trust/filter matrix and live revocation", async () => {
+  const policy = slackPolicy({ open_channels: ["COPEN"] });
+  // New opt-ins are independent of the legacy channel/sender intersection.
+  const slack = await startSlackFixture({ SLACK_ALLOWLIST_FILE: policy.file,
+    SLACK_ALLOWED_USERS: "UOWNER", SLACK_ALLOWED_CHANNELS: "COLD" });
+  const cases = [
+    ["UOWNER", {}, true, "owner"], ["UMEMBER", {}, true, "allowed"],
+    ["UUNKNOWN", { username: "Fixture Owner", user_profile: { real_name: "Fixture Owner" } }, true, ""],
+    ["UUNKNOWN", { thread_ts: "1.1" }, true, ""],
+    ["UUNKNOWN", { thread_ts: "1.1", subtype: "thread_broadcast" }, true, ""],
+    ["UUNKNOWN", { subtype: "me_message" }, true, ""],
+    ["UOWNER", { bot_id: "BOTHER", subtype: "bot_message", username: "Fixture Owner" }, true, ""],
+    [undefined, { bot_id: "BOTHER", subtype: "bot_message", bot_profile: { name: "Fixture Owner" } }, true, ""],
+    ["UBOT", {}, false], [undefined, { bot_id: "BSELF", subtype: "bot_message" }, false],
+    ["UOWNER", { subtype: "message_changed" }, false], ["UOWNER", { subtype: "message_deleted" }, false],
+    ["UOWNER", { subtype: "channel_join" }, false], ["UOWNER", { subtype: "message_replied" }, false],
+    [undefined, { bot_profile: { id: "BOTHER", name: "Fixture Owner" } }, true, ""],
+    [undefined, { bot_profile: { id: "BSELF" } }, false],
+    ["UUNKNOWN", { channel: "COLD", type: "app_mention" }, false],
+    ["UOWNER", { channel: "COLD" }, false],
+    ["UOWNER", { channel: "COLD", type: "app_mention" }, true, "owner"],
+  ];
+  const expected = [];
+  for (const [i, [user, extra, admitted, role]] of cases.entries()) {
+    const event = { ...slackEvent(user, "COPEN", `60.${i + 1}`), ...extra };
+    slack.deliver(event);
+    if (admitted) slack.deliver({ ...event, type: "app_mention" });
+    if (admitted) expected.push([event.ts, role]);
+  }
+  slack.deliver(slackEvent("UOWNER", "DOWNER", "60.99"));
+  await until(() => slack.events.some(({ data }) => data.ts === "60.99"), "open channel matrix barrier");
+  expected.push(["60.99", "owner"]);
+  assert.deepEqual(slack.events.map(({ data }) => [data.ts, data.role]).sort(), expected.sort());
+  for (const { data } of slack.events.filter(({ data }) => data.channel === "COPEN")) {
+    assert.equal(data.via, "channel");
+    if (data.role === "") {
+      assert.equal(data.untrusted, true);
+      assert.equal(data.from_name, undefined);
+      assert.ok(["UUNKNOWN", "UOWNER", "BOTHER"].includes(data.user));
+    } else {
+      assert.equal(data.untrusted, undefined);
+      assert.match(data.from_name, /^Fixture /);
+    }
+  }
+  assert.equal(slack.history.length, 0, "open replies need no bot-parent lookup");
+  policy.write({ ...policy.config, open_channels: [] });
+  slack.deliver(slackEvent("UUNKNOWN", "COPEN", "61.1"), slackEvent("UOWNER", "DOWNER", "61.2"));
+  await until(() => slack.events.some(({ data }) => data.ts === "61.2"), "revocation barrier");
+  assert.ok(!slack.events.some(({ data }) => data.ts === "61.1"));
+});
+
+test("Slack email classification precedes sender/subtype gates, bounds and redacts all fields", async () => {
+  const policy = slackPolicy({ open_channels: ["COPEN"], email_channel: "CMAIL" });
+  const secret = "ghp_" + "0".repeat(36);
+  const slack = await startSlackFixture({ SLACK_ALLOWLIST_FILE: policy.file, SLACK_REDACT: "1" });
+  const mail = { filetype: "email", from: [{ address: secret + "@fixture.invalid", name: secret + " name" },
+    { address: "SECOND SENDER", name: "SECOND NAME" }], subject: secret + " subject",
+    plain_text: secret + " body", preview_plain_text: "UNUSED PREVIEW", preview: "UNUSED FALLBACK",
+    url_private: "PRIVATE URL" };
+  const email = (ts, channel, extra = {}) => ({ ...slackEvent("UOWNER", channel, ts),
+    subtype: "file_share", files: [mail], ...extra });
+  slack.deliver(
+    email("70.1", "CMAIL"), email("70.2", "COPEN", { user: "UUNKNOWN", thread_ts: "1.1" }),
+    email("70.3", "CMAIL", { user: undefined, bot_id: "BEMAIL", subtype: "bot_message" }),
+    email("70.4", "CMAIL", { bot_profile: { name: "Owner" }, subtype: "email_integration" }),
+    email("70.5", "COLD", { type: "app_mention" }), email("70.6", "DOWNER"),
+    email("70.7", "CMAIL", { user: "UBOT" }),
+    ...["message_changed", "message_deleted", "channel_join"].map((subtype, i) => email(`70.${8 + i}`, "COPEN", { subtype })),
+    email("70.11", "CMAIL", { files: [{ ...mail, plain_text: "", preview_plain_text: "preview plain" }] }),
+    email("70.12", "CMAIL", { files: [{ ...mail, plain_text: null, preview_plain_text: {}, preview: "preview" }] }),
+    email("70.13", "CMAIL", { files: [{ ...mail, from: [{ address: secret + " " + "a".repeat(300),
+      name: secret + " " + "n".repeat(300) }], subject: secret + " " + "s".repeat(600), plain_text: secret + " " + "t".repeat(4100) }] }),
+    email("70.14", "CMAIL", { files: [{ filetype: "email" }] }),
+    slackEvent("UUNKNOWN", "CMAIL", "70.15", "app_mention"),
+    slackEvent("UOWNER", "CMAIL", "70.16"),
+    slackEvent("UOWNER", "CMAIL", "70.17", "app_mention"),
+  );
+  await until(() => slack.events.some(({ data }) => data.ts === "70.17"), "email matrix barrier");
+  assert.deepEqual(slack.events.map(({ data }) => data.ts), ["70.1", "70.2", "70.3", "70.4", "70.11", "70.12", "70.13", "70.14", "70.17"]);
+  const emails = slack.events.filter(({ type }) => type === "com.slack.email");
+  for (const { data } of emails) {
+    assert.equal(data.untrusted, true);
+    assert.equal(data.kind, "email");
+    assert.equal(data.via, "email");
+    assert.equal(data.user, undefined);
+    assert.equal(data.from_name, undefined);
+    assert.equal(data.role, "");
+  }
+  assert.equal(emails[0].data.email_from, "[REDACTED]@fixture.invalid");
+  assert.equal(emails[0].data.email_from_name, "[REDACTED] name");
+  assert.equal(emails[0].data.email_subject, "[REDACTED] subject");
+  assert.equal(emails[0].data.text, "[REDACTED] body");
+  assert.equal(emails[1].data.thread_ts, "1.1");
+  assert.equal(emails[4].data.text, "preview plain");
+  assert.equal(emails[5].data.text, "preview");
+  assert.deepEqual(["email_from", "email_from_name", "email_subject", "text"].map((key) => emails[6].data[key].length), [256, 256, 512, 4000]);
+  assert.equal(emails[6].data.secret_removed, true);
+  assert.equal(emails[7].data.email_from, "");
+  assert.equal(emails[7].data.text, "");
+  assert.doesNotMatch(JSON.stringify(slack.events), /SECOND|UNUSED|PRIVATE URL/);
+  assert.ok(!JSON.stringify(slack.events).includes(secret));
+  slack.deliver(email("70.1", "CMAIL", { type: "app_mention" }), slackEvent("UOWNER", "DOWNER", "70.99"));
+  await until(() => slack.events.some(({ data }) => data.ts === "70.99"), "email duplicate barrier");
+  assert.equal(slack.events.filter(({ data }) => data.ts === "70.1").length, 1);
+});
 
 test("Slack file shares project only metadata, tolerate missing files, and preserve normal messages", async () => {
   const slack = await startSlackFixture({ SLACK_ALLOWED_USERS: "UALICE" });
@@ -1757,7 +1873,14 @@ test("Slack refuses startup with a missing or structurally invalid configured al
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const bad = join(dir, "bad.json");
   writeFileSync(bad, JSON.stringify({ owner: { id: "UOWNER" }, allowed: [], channels: [] }));
-  for (const file of [bad, join(dir, "missing.json")]) {
+  const malformed = [null, "COPEN", ["COPEN", 1], [""], ["bad"]].map((open_channels) => ({ open_channels }));
+  malformed.push(...[null, [], 1, "", "bad"].map((email_channel) => ({ email_channel })));
+  const invalidFiles = malformed.map((extra, i) => {
+    const path = join(dir, `invalid-${i}.json`);
+    writeFileSync(path, JSON.stringify({ owner: { id: "UOWNER", name: "Owner" }, allowed: [], channels: [], ...extra }));
+    return path;
+  });
+  for (const file of [bad, join(dir, "missing.json"), ...invalidFiles]) {
     const slack = spawnFd3Script("await import(process.env.SLACK_SCRIPT_URL)", {
       plugin: "slack",
       env: {

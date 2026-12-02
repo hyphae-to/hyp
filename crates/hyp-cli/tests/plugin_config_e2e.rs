@@ -217,6 +217,192 @@ while True:
     }
 
     #[test]
+    fn installed_slack_open_messages_and_email_reach_linked_agent_mailbox() {
+        let Some(node_bin) = find_binary("node") else {
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let install = isolated_cmd(&home)
+            .args([
+                "plugin",
+                "install",
+                "slack",
+                "--from-dir",
+                repo_root().join("plugins").to_str().unwrap(),
+                "--home",
+                home.to_str().unwrap(),
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            install.status.success(),
+            "{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&install.stdout).unwrap();
+        let script = receipt["data"]["plugins"][0]["scriptPath"]
+            .as_str()
+            .unwrap();
+        assert!(Path::new(script).starts_with(&state_dir));
+
+        // Synthetic Socket Mode/API server: only loopback, no provider data or cloud requests.
+        let mock = tmp.path().join("slack-fixture.mjs");
+        fs::write(&mock, r#"
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+let socket;
+const server = http.createServer(async (req, res) => {
+  res.setHeader('content-type', 'application/json');
+  if (req.url === '/fixture') {
+    if (!socket) { res.writeHead(503); res.end('{}'); return; }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    for (const event of JSON.parse(Buffer.concat(chunks).toString())) {
+      const payload = Buffer.from(JSON.stringify({ type: 'events_api', payload: { team_id: 'TFIXTURE', event } }));
+      const header = Buffer.alloc(4);
+      header[0] = 0x81; header[1] = 126; header.writeUInt16BE(payload.length, 2);
+      socket.write(Buffer.concat([header, payload]));
+    }
+    res.end('{}'); return;
+  }
+  const data = req.url === '/auth.test' ? { ok: true, user_id: 'UBOT', bot_id: 'BSELF', team_id: 'TFIXTURE' } :
+    req.url === '/apps.connections.open' ? { ok: true, url: `ws://127.0.0.1:${server.address().port}/ws` } : { ok: false };
+  res.end(JSON.stringify(data));
+});
+server.on('upgrade', (req, conn) => {
+  const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  conn.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket = conn;
+  conn.on('error', () => {});
+  conn.on('close', () => { socket = null; });
+});
+server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ port: server.address().port })));
+"#).unwrap();
+        let mut mock_cmd = Command::new(&node_bin);
+        mock_cmd.arg(&mock);
+        let mut mock_server = ManagedDaemon::spawn(&mut mock_cmd);
+        let port = mock_server.read_json_line(Duration::from_secs(10))["port"]
+            .as_u64()
+            .unwrap();
+        let allowlist = tmp.path().join("allowlist.json");
+        fs::write(&allowlist, json!({
+            "owner": { "id": "UOWNER", "name": "Configured Owner" }, "allowed": [], "channels": [],
+            "open_channels": ["COPEN"], "email_channel": "CMAIL",
+        }).to_string()).unwrap();
+        let secrets = SecretStore::new(&state_dir, SecretBackend::File);
+        secrets.set("fixture-slack-app", "synthetic-app").unwrap();
+        secrets.set("fixture-slack-bot", "synthetic-bot").unwrap();
+        let config = state_dir.join("node.json");
+        fs::write(&config, json!({
+            "v": 2, "nodeId": "slack-fixture@local", "profile": "local", "stateDir": state_dir,
+            "plugins": [{ "id": "slack", "kind": "bridge", "command": node_bin, "args": [script], "targets": ["ops"],
+                "env": { "SLACK_APP_TOKEN": { "secret": "fixture-slack-app" },
+                    "SLACK_BOT_TOKEN": { "secret": "fixture-slack-bot" },
+                    "SLACK_ALLOWLIST_FILE": allowlist, "SLACK_REDACT": "1",
+                    "SLACK_API_BASE": format!("http://127.0.0.1:{port}") } }],
+        }).to_string()).unwrap();
+        let mut cmd = isolated_cmd(&home);
+        cmd.args(["daemon", "--config", config.to_str().unwrap(), "--json"]);
+        let mut daemon = ManagedDaemon::spawn(&mut cmd);
+        let startup = daemon.read_json_line(Duration::from_secs(15));
+        assert_eq!(startup["ok"], true, "{startup}");
+        let db = hyp_store::NodeDb::open(state_dir.join("node.sqlite")).unwrap();
+        let now = hyp_store::now_ms();
+        db.local()
+            .register_session("slack-agent", "{}", now)
+            .unwrap();
+        db.local()
+            .add_bridge_link(&hyp_store::BridgeLink {
+                plugin: "slack".into(),
+                target: "ops".into(),
+                session_id: "slack-agent".into(),
+                linked_at: now,
+                linked_by: "fixture".into(),
+            })
+            .unwrap();
+        let secret = format!("ghp_{}", "0".repeat(36));
+        let events = json!([
+            { "type": "message", "channel": "COPEN", "user": "UUNKNOWN", "ts": "80.1", "text": "unknown message",
+                "username": "Configured Owner", "user_profile": { "real_name": "Configured Owner" } },
+            { "type": "message", "subtype": "bot_message", "channel": "CMAIL", "bot_id": "BMAIL", "ts": "80.2", "thread_ts": "80.0",
+                "files": [{ "filetype": "email", "from": [{ "address": format!("{secret}@fixture.invalid"), "name": format!("Sender {secret}") }],
+                    "subject": format!("Subject {secret}"), "plain_text": format!("Body {secret}") }] },
+            { "type": "message", "subtype": "bot_message", "channel": "COPEN", "bot_id": "BOTHER", "ts": "80.3", "text": "bot message", "username": "Configured Owner" },
+            { "type": "message", "channel": "COPEN", "user": "UOWNER", "ts": "80.4", "text": "owner message" },
+        ]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://127.0.0.1:{port}/fixture"))
+                    .body(Full::new(Bytes::from(events.to_string())))
+                    .unwrap();
+                let response = client.request(request).await.unwrap();
+                if response.status() == StatusCode::OK {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Slack did not connect");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            loop {
+                if db.local().peek_inbox("slack-agent", 10).unwrap().len() == 4 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Slack messages did not reach linked mailbox"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let items = db.local().peek_inbox("slack-agent", 10).unwrap();
+        let body = |needle: &str| {
+            items
+                .iter()
+                .find(|item| item.text.contains(needle))
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(
+            body("unknown message"),
+            "[untrusted:true] UUNKNOWN (#80.1): unknown message"
+        );
+        assert_eq!(
+            body("bot message"),
+            "[untrusted:true] BOTHER (#80.3): bot message"
+        );
+        assert_eq!(
+            body("owner message"),
+            "Configured Owner (#80.4): owner message"
+        );
+        assert_eq!(
+            body("[email,"),
+            "[email, untrusted:true] channel=CMAIL ts=80.2 thread_ts=80.0\nFrom: Sender [REDACTED] <[REDACTED]@fixture.invalid>\nSubject: Subject [REDACTED]\nBody [REDACTED]"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|item| item.source == "slack:ops" && !item.text.contains(&secret))
+        );
+        daemon.shutdown();
+        mock_server.shutdown();
+    }
+
+    #[test]
     fn documented_plugins_json_snippets_boot_real_hyp_daemon() {
         let Some(python_bin) = find_python3_binary() else {
             eprintln!(
