@@ -6,7 +6,6 @@
 //! across all 9 harnesses (`antigravity`, `claude`, `codex`, `cursor`, `opencode`, `gemini`,
 //! `openclaw`, `herdr`, `t3`).
 
-use hyp_harness_ipc::caller::is_valid_session_id;
 use hyp_harness_ipc::hints::{
     canonical_openclaw_session_id, parse_openclaw_agent_id_from_session_key,
     validate_openclaw_session_key,
@@ -443,16 +442,8 @@ fn insert_transport_hints(
 
 pub use hyp_harness_ipc::caller::is_valid_session_token;
 
-/// Reads and validates `HYPHAE_SESSION_TOKEN` from the current process environment.
-pub fn infer_session_token_from_env() -> Option<String> {
-    let raw = hyp_harness_ipc::ambient_env_var("HYPHAE_SESSION_TOKEN")?;
-    let trimmed = raw.trim();
-    if is_valid_session_token(trimmed) {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
-}
+/// Reads a private session credential file, with legacy environment input during migration.
+pub use hyp_harness_ipc::session_credential::infer_session_token_from_env;
 
 fn attach_session_token(pkt: &mut Map<String, Value>, session_token: Option<&str>) {
     if let Some(tok) = session_token
@@ -512,76 +503,21 @@ fn attach_openclaw_session_hints(
     added
 }
 
-/// Validates `session_id` strictly against [`is_valid_session_id`] (ASCII `[A-Za-z0-9:._-]`
-/// only — zero quotes, newlines, or shell metacharacters) and appends
-/// `export HYPHAE_SESSION_ID='<session_id>'\n` to `env_file` (Claude Code's `$CLAUDE_ENV_FILE`).
-///
-/// Fails closed on invalid IDs (returning `false` without touching disk) and never panics or
-/// propagates I/O errors so hooks never fail if `env_file` is unwritable.
+/// Exports the validated session ID and clears obsolete raw credentials.
 pub fn export_claude_session_env_file(env_file: &Path, session_id: &str) -> bool {
     export_claude_session_env_file_with_token(env_file, session_id, None)
 }
 
-/// Like [`export_claude_session_env_file`], additionally exporting a validated
-/// `export HYPHAE_SESSION_TOKEN='<token>'\n` line when `session_token` is present and valid.
+/// Stores the capability privately beside Claude's session env file and exports
+/// only its path. Rewrites old raw-token exports without executing shell input.
+/// Hooks remain best effort on I/O failure and never print credential contents.
 pub fn export_claude_session_env_file_with_token(
     env_file: &Path,
     session_id: &str,
     session_token: Option<&str>,
 ) -> bool {
-    if !is_valid_session_id(session_id)
-        || session_id.strip_prefix("claude:").is_none_or(str::is_empty)
-    {
-        return false;
-    }
-    if env_file.as_os_str().is_empty() {
-        return false;
-    }
-    let valid_token = match session_token {
-        Some(tok) => {
-            if !is_valid_session_token(tok) {
-                return false;
-            }
-            Some(tok)
-        }
-        None => None,
-    };
-
-    let id_line = format!("export HYPHAE_SESSION_ID='{session_id}'");
-    let tok_line = valid_token.map(|tok| format!("export HYPHAE_SESSION_TOKEN='{tok}'"));
-
-    let existing = std::fs::read_to_string(env_file)
-        .unwrap_or_default()
-        .replace("\r\n", "\n");
-    let has_id = existing.lines().any(|l| l == id_line);
-    let has_tok = match &tok_line {
-        Some(line) => existing.lines().any(|l| l == line),
-        None => true,
-    };
-    if has_id && has_tok {
-        return true;
-    }
-
-    let mut to_append = String::new();
-    if !has_id {
-        to_append.push_str(&id_line);
-        to_append.push('\n');
-    }
-    if let Some(line) = tok_line {
-        if !has_tok {
-            to_append.push_str(&line);
-            to_append.push('\n');
-        }
-    }
-
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(env_file)
-    else {
-        return false;
-    };
-    file.write_all(to_append.as_bytes()).is_ok() && file.flush().is_ok()
+    hyp_harness_ipc::session_credential::export_claude_env(env_file, session_id, session_token)
+        .is_ok()
 }
 
 /// Pure hook decision engine with injectable RPC callback (easily unit-tested without sockets).
@@ -1473,7 +1409,7 @@ mod tests {
             .replace("\r\n", "\n");
         assert_eq!(
             contents,
-            "export HYPHAE_SESSION_ID='claude:9d7c2b10-abc_1.2'\n"
+            "export HYPHAE_SESSION_ID='claude:9d7c2b10-abc_1.2'\nunset HYPHAE_SESSION_TOKEN\n"
         );
 
         // Shell-injection & malformed session IDs MUST fail closed and write NOTHING!

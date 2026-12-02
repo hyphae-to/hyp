@@ -105,7 +105,7 @@ pub fn infer_herdr_terminal_from_env() -> Option<String> {
     hyp_harness_ipc::hints::detect_env_terminal_id()
 }
 
-/// Resolves a validated per-session auth token strictly from `HYPHAE_SESSION_TOKEN` in the
+/// Resolves a validated per-session auth token from a private file (or legacy raw input) in the
 /// current process environment. NEVER reads another session's token from disk.
 pub fn infer_session_token_from_env() -> Option<String> {
     crate::hooks::infer_session_token_from_env()

@@ -20,9 +20,9 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { after, test } from "node:test";
+import { afterEach, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { redactSlackInboundData } from "../slack/redact.mjs";
+import { redactSlackInboundData, redactSlackSecrets } from "../slack/redact.mjs";
 
 const PLUGINS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SDK_URL = pathToFileURL(join(PLUGINS_DIR, "sdk", "client.mjs")).href;
@@ -31,20 +31,20 @@ const SLACK_SCRIPT = join(PLUGINS_DIR, "slack", "index.mjs");
 const TELEGRAM_SCRIPT = join(PLUGINS_DIR, "telegram", "index.mjs");
 
 const cleanups = [];
-after(async () => {
-  for (const fn of cleanups.reverse()) {
-    await fn();
-  }
+afterEach(async () => {
+  // Release subprocesses, sockets and state before the next test. Keeping every
+  // fixture alive until suite teardown accumulates resources on hosted runners.
+  while (cleanups.length) await cleanups.pop()();
 });
 
-async function until(check, label, timeoutMs = 5_000) {
+async function until(check, label, timeoutMs = 5_000, diagnostics = () => "") {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = await check();
     if (value) return value;
     await new Promise((r) => setTimeout(r, 15));
   }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`);
+  throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}${diagnostics()}`);
 }
 
 /** Spawns an inline ESM Node 24 subprocess wired to a real fd-3 pipe like SubprocessSupervisor. */
@@ -1274,9 +1274,11 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
     }
   });
   await until(() => socket, "Slack Socket Mode fixture connected");
+  const wait = (check, label) => until(check, label, 5_000,
+    () => ` (Slack fixture stderr: ${redactSlackSecrets(child.stderr())})`);
 
   return {
-    events, posts, updates, history, stderr: child.stderr,
+    events, posts, updates, history, stderr: child.stderr, wait,
     async stop() {
       lines.close();
       child.channel.destroy();
@@ -1295,7 +1297,7 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
     async post(params) {
       const id = ++requestId;
       send({ id, method: "hyphae/post", params: { target: "ops", params } });
-      return until(() => responses.get(id), `Slack post result ${id}`);
+      return wait(() => responses.get(id), `Slack post result ${id}`);
     },
   };
 }
@@ -1410,7 +1412,7 @@ test("Slack records an external bot choice before forwarding, then retries the p
   click({ channel: { id: "COTHER" } });
   click({ actions: [{ ...payload.actions[0], action_id: "forged" }] });
   click();
-  await until(() => slack.stderr().includes("unacknowledged"), "Slack update failure");
+  await slack.wait(() => slack.stderr().includes("unacknowledged"), "Slack update failure");
   assert.equal(slack.events.length, 0);
   assert.equal(slack.updates.length, 1);
   click();
@@ -1482,7 +1484,7 @@ test("Slack persists external same-bot threads and verifies allowed replies to u
     { ...slackEvent("UBOT", "COPS", "10.2"), thread_ts: "9.1", bot_id: "BSAME" },
     slackEvent("UALICE", "COPS", "11.1", "app_mention"),
   );
-  await until(() => first.events.length === 1, "own bot posts are tracked silently");
+  await first.wait(() => first.events.length === 1, "own bot posts are tracked silently");
   await first.stop();
   const slack = await startSlackFixture(env, { roots: {
     "COPS:8.1": { ok: true, messages: [{ user: "UBOT", ts: "8.1" }] },

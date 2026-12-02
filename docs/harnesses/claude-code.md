@@ -30,3 +30,9 @@ Claude Code v2.1.287+ gets a persistent live status indicator beneath the prompt
 - Asking Claude to *"join the Hyphae mesh as `builder`"* succeeds and updates the live status indicator.
 
 If messages do not arrive, restart Claude Desktop/Code and check [Troubleshooting](../operations/troubleshooting.md).
+
+## Session credentials
+
+Session authentication uses `HYPHAE_SESSION_TOKEN_FILE`, a path to a private, session-bound JSON credential in `.hyphae-session-credentials/` beside Claude's env file. The filename hashes the session ID, so punctuation and Windows reserved names never become path components. Hooks, MCP callers (including resumed channels), and `hyp wait` / `hyp watch` read the same file. Unix requires user ownership and modes `0700`/`0600`; Windows creates a protected current-user DACL and rejects reparse points or broader ACLs. The exported path is shell-quoted for Claude's Bash launcher.
+
+SessionStart atomically migrates old raw-token exports, preserves unrelated exports, and unsets inherited `HYPHAE_SESSION_TOKEN`. Legacy raw environment input remains readable for already running sessions, but new exports contain only the path. Explicit file input takes precedence and never falls back to a raw token on file validation failure. Credentials survive tool calls, turn stops, disconnects, and daemon restarts. They remain with Claude's session directory until that directory is cleaned up; mesh leave still clears enrollment and the file cannot restore it. Restart does not rotate a matching credential.

@@ -588,12 +588,14 @@ dependencies = [
  "base64",
  "hyp-crypto",
  "hyp-proto",
+ "libc",
  "ring",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

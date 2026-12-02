@@ -25,6 +25,7 @@ struct Client {
     input: ChildStdin,
     seq: u64,
     notices: std::collections::VecDeque<Value>,
+    credential_path: Option<String>,
 }
 impl Client {
     fn spawn(home: &Path, socket: &Path, credential: Option<(&str, &str)>) -> Self {
@@ -51,9 +52,9 @@ impl Client {
         if legacy_channel {
             cmd.arg("--claude-channel");
         }
-        if let Some((sid, token)) = credential {
+        if let Some((sid, path)) = credential {
             cmd.env("HYPHAE_SESSION_ID", sid)
-                .env("HYPHAE_SESSION_TOKEN", token);
+                .env("HYPHAE_SESSION_TOKEN_FILE", path);
         }
         let mut process = ManagedProcess::spawn("resume MCP", &mut cmd);
         let input = process.take_stdin().unwrap();
@@ -62,6 +63,7 @@ impl Client {
             input,
             seq: 0,
             notices: Default::default(),
+            credential_path: credential.map(|(_, path)| path.to_owned()),
         };
         client.rpc(
             "initialize",
@@ -96,7 +98,37 @@ impl Client {
     }
     fn verified(&mut self, home: &Path, sock: &Path, name: &str, args: Value) -> Value {
         let call_id = format!("toolu_resume_{}", self.seq + 1);
-        run_claude_pre_tool_use_hook(home, sock, "resume-native", &call_id, name, args.clone());
+        if let Some(path) = self.credential_path.as_deref() {
+            let mut command = isolated_cmd(home);
+            command
+                .args([
+                    "hook",
+                    "claude",
+                    "pre-tool-use",
+                    "--socket",
+                    sock.to_str().unwrap(),
+                ])
+                .env("HYPHAE_SESSION_ID", SID)
+                .env("HYPHAE_SESSION_TOKEN_FILE", path)
+                .stdin(Stdio::piped());
+            let mut hook = ManagedProcess::spawn("file-authenticated hook", &mut command);
+            hook.take_stdin()
+                .unwrap()
+                .write_all(
+                    json!({
+                        "session_id":"resume-native", "tool_name":name,
+                        "tool_use_id":call_id, "tool_input":args
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap();
+            let response = hook.read_json_line(LIMIT);
+            assert!(!response.to_string().contains("st_"));
+            assert!(hook.wait_timeout(LIMIT).expect("hook hung").success());
+        } else {
+            run_claude_pre_tool_use_hook(home, sock, "resume-native", &call_id, name, args.clone());
+        }
         let response = self.rpc(
             "tools/call",
             json!({
@@ -211,13 +243,18 @@ async fn fresh_process_recovers_enrollment_and_transport_without_rejoin_and_reje
         Some(&env_file),
     );
     let exports = std::fs::read_to_string(env_file).unwrap();
-    let token = exports
+    assert!(!exports.contains("export HYPHAE_SESSION_TOKEN="));
+    let credential_path = exports
         .lines()
-        .find_map(|l| {
-            l.strip_prefix("export HYPHAE_SESSION_TOKEN='")?
+        .find_map(|line| {
+            line.strip_prefix("export HYPHAE_SESSION_TOKEN_FILE='")?
                 .strip_suffix('\'')
         })
         .unwrap();
+    // Raw protocol attack cases below still use the dummy credential, never argv/env.
+    let credential_bytes = std::fs::read(credential_path).unwrap();
+    let credential: Value = serde_json::from_slice(&credential_bytes).unwrap();
+    let token = credential["token"].as_str().unwrap();
     let mut original = Client::spawn(dir.path(), socket, None);
     original.verified(
         dir.path(),
@@ -282,8 +319,28 @@ async fn fresh_process_recovers_enrollment_and_transport_without_rejoin_and_reje
     assert_eq!(scratch_response["error"]["code"], "caller_unverifiable");
     drop((scratch_reader, scratch_write));
     assert_eq!(node.db().local().pending_count(SID).unwrap(), 1);
-    // Fresh OS process, normal initialize, zero mesh tool calls before queued wakeup.
-    let mut resumed = Client::spawn(dir.path(), socket, Some((SID, token)));
+    drop((no_proof, wrong, cross));
+    daemon.shutdown();
+    drop(daemon);
+    node.shutdown();
+    drop(node);
+    // Reopen the real SQLite and file secret store, with no surviving daemon or
+    // node runtime to supply a credential or enrollment from memory.
+    let node = self::node(dir.path());
+    let daemon = LocalDaemon::start(
+        node.clone(),
+        None,
+        LocalDaemonConfig {
+            auto_detect_transports: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let socket = daemon.socket_path();
+    assert!(std::fs::read(credential_path).unwrap() == credential_bytes);
+    // Fresh OS process after daemon restart, zero mesh calls before queued wakeup.
+    let mut resumed = Client::spawn(dir.path(), socket, Some((SID, credential_path)));
     resumed.notice();
     assert_eq!(
         node.db().local().pending_count(SID).unwrap(),
@@ -303,11 +360,15 @@ async fn fresh_process_recovers_enrollment_and_transport_without_rejoin_and_reje
     );
     // Fresh owner wins; closing older authenticated channels must not tear it down.
     let stale = raw_channel(socket, SID, Some(token)).await;
-    let mut newest =
-        Client::spawn_config(dir.path(), socket, Some((SID, token)), "legacy-host", true);
+    let mut newest = Client::spawn_config(
+        dir.path(),
+        socket,
+        Some((SID, credential_path)),
+        "legacy-host",
+        true,
+    );
     drop(stale);
     drop(resumed);
-    drop((no_proof, wrong, cross));
     barrier(socket).await;
     let idle = daemon_rpc_async(
         socket,
@@ -323,7 +384,7 @@ async fn fresh_process_recovers_enrollment_and_transport_without_rejoin_and_reje
     assert_eq!(node.db().local().pending_count(SID).unwrap(), 0);
     newest.verified(dir.path(), socket, "hyp_mesh", json!({"action":"leave"}));
     drop(newest);
-    let mut after_leave = Client::spawn(dir.path(), socket, Some((SID, token)));
+    let mut after_leave = Client::spawn(dir.path(), socket, Some((SID, credential_path)));
     let status = after_leave.verified(dir.path(), socket, "hyp_mesh", json!({"action":"status"}));
     assert!(
         status["handle"].is_null(),
@@ -702,4 +763,103 @@ fn harness_call_error(
     hook(home, socket, harness, "pre-tool-use", payload);
     let response = client.rpc("tools/call", json!({"name":"hyp_mesh","arguments":{"action":"join","handle":handle},"_meta":{"callId":call_id}}));
     response["result"]["isError"] == true
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_authenticated_once_and_stream_waiters_reject_missing_and_wrong_credentials_after_restart()
+ {
+    for stream in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let node = node(dir.path());
+        let config = LocalDaemonConfig {
+            auto_detect_transports: false,
+            ..Default::default()
+        };
+        let daemon = LocalDaemon::start(node.clone(), None, config.clone())
+            .await
+            .unwrap();
+        let env_file = dir.path().join("claude.env");
+        hook_with_env(
+            dir.path(),
+            daemon.socket_path(),
+            "claude",
+            "session-start",
+            json!({"session_id":"resume-native"}),
+            Some(&env_file),
+        );
+        let exports = std::fs::read_to_string(&env_file).unwrap();
+        let path = exports
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("export HYPHAE_SESSION_TOKEN_FILE='")?
+                    .strip_suffix('\'')
+            })
+            .unwrap();
+        let mut client = Client::spawn(dir.path(), daemon.socket_path(), Some((SID, path)));
+        client.verified(
+            dir.path(),
+            daemon.socket_path(),
+            "hyp_mesh",
+            json!({"action":"join","handle":"resumed"}),
+        );
+        drop(client);
+        barrier(daemon.socket_path()).await;
+        message(&daemon, "wait-backlog").await;
+        daemon.shutdown();
+        drop(daemon);
+        let daemon = LocalDaemon::start(node.clone(), None, config)
+            .await
+            .unwrap();
+        // Syntactically valid but wrong dummy credential proves the file is attached,
+        // rather than merely accepted by a local parser and discarded by the client.
+        let wrong_dir = dir.path().join("wrong");
+        std::fs::create_dir(&wrong_dir).unwrap();
+        let wrong_env = wrong_dir.join("env.sh");
+        hyp_harness::hooks::export_claude_session_env_file_with_token(
+            &wrong_env,
+            SID,
+            Some("st_wrong-dummy"),
+        );
+        let wrong_exports = std::fs::read_to_string(wrong_env).unwrap();
+        let wrong_path = wrong_exports
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("export HYPHAE_SESSION_TOKEN_FILE='")?
+                    .strip_suffix('\'')
+            })
+            .unwrap();
+        for (proof, allowed) in [(None, false), (Some(wrong_path), false), (Some(path), true)] {
+            let mut command = isolated_cmd(dir.path());
+            command.args([
+                "wait",
+                "--session",
+                SID,
+                "--socket",
+                daemon.socket_path().to_str().unwrap(),
+                "--timeout",
+                "1",
+            ]);
+            if stream {
+                command.arg("--stream");
+            }
+            if let Some(path) = proof {
+                command
+                    .env("HYPHAE_SESSION_ID", SID)
+                    .env("HYPHAE_SESSION_TOKEN_FILE", path);
+            }
+            let mut waiter = ManagedProcess::spawn("file-authenticated wait", &mut command);
+            if allowed {
+                let line = waiter
+                    .try_read_line(LIMIT)
+                    .expect("authenticated wait produced no wake");
+                assert!(!line.contains("st_"));
+            }
+            assert_eq!(
+                waiter.wait_timeout(LIMIT).expect("wait hung").success(),
+                allowed
+            );
+        }
+        daemon.shutdown();
+        node.shutdown();
+    }
 }
