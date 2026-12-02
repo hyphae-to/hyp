@@ -19,6 +19,9 @@ use hyp_harness_ipc::protocol::HarnessKind;
 use hyp_harness_ipc::sock::{
     MAX_SOCKET_LINE_BYTES, read_bounded_line_async, write_ndjson_line_async,
 };
+use hyp_harness_transport::transport::herdr::{
+    DEFAULT_HERDR_BIN, HerdrProbeOutcome, probe_herdr_terminal_detailed,
+};
 use hyp_harness_transport::transport::openclaw::REASON_OPENCLAW_GATEWAY_UNAVAILABLE;
 use hyp_store::uuid_v4;
 use serde_json::{Map, Value, json};
@@ -37,10 +40,82 @@ struct McpSocketContext {
     channel_session_id: Option<String>,
     ephemeral_client_id: Option<String>,
     verified_session_id: Option<String>,
+    display_session_id: Option<String>,
+    display_probe: Option<tokio::task::JoinHandle<()>>,
     hints: TransportHints,
 }
 
 impl McpSocketContext {
+    async fn clear_display_session(&mut self, daemon: &LocalDaemonInner, conn_id: u64) {
+        if let Some(task) = self.display_probe.take() {
+            task.abort();
+            // Join before removal so a completed probe cannot insert after EOF.
+            let _ = task.await;
+        }
+        unbind_display_session(daemon, conn_id, self.display_session_id.take().as_deref());
+    }
+
+    async fn bind_display_session(
+        &mut self,
+        daemon: &Arc<LocalDaemonInner>,
+        conn_id: u64,
+        session_id: &str,
+    ) {
+        let already_bound = daemon
+            .session_runtime()
+            .get(session_id)
+            .and_then(|runtime| runtime.herdr_display_bindings.as_ref())
+            .is_some_and(|bindings| bindings.contains_key(&conn_id));
+        if self.display_session_id.as_deref() == Some(session_id)
+            && (already_bound
+                || self
+                    .display_probe
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished()))
+        {
+            return;
+        }
+        self.clear_display_session(daemon, conn_id).await;
+        if !daemon.config.auto_detect_transports {
+            return;
+        }
+        let Some(tid) = self.hints.herdr_terminal_id.clone() else {
+            return;
+        };
+        let bin = daemon
+            .config
+            .herdr_bin
+            .as_deref()
+            .unwrap_or(DEFAULT_HERDR_BIN)
+            .to_owned();
+        let expected_created_ms = self.hints.herdr_created_ms;
+        let daemon = Arc::clone(daemon);
+        let sid = session_id.to_owned();
+        self.display_session_id = Some(sid.clone());
+        // Metadata discovery must not delay mcp.caps (300 ms) or tool calls.
+        self.display_probe = Some(tokio::spawn(async move {
+            let HerdrProbeOutcome::LiveAgent(target) =
+                probe_herdr_terminal_detailed(&bin, &tid).await
+            else {
+                return;
+            };
+            let Some(created_ms) = target.created_ms else {
+                return;
+            };
+            if expected_created_ms.is_some_and(|pin| pin != created_ms) {
+                return;
+            }
+            daemon
+                .session_runtime()
+                .entry(sid)
+                .or_default()
+                .herdr_display_bindings
+                .get_or_insert_default()
+                .insert(conn_id, (target.terminal_id, created_ms));
+            daemon.bump_ui_rev();
+        }));
+    }
+
     fn set_channel_session(
         &mut self,
         daemon: &Arc<LocalDaemonInner>,
@@ -464,6 +539,9 @@ pub(super) async fn handle_connection<R, W>(
                         {
                             unbind_channel(&daemon, conn_id, sid);
                         }
+                        if let Some(ctx) = mcp_ctx.as_mut() {
+                            ctx.clear_display_session(&daemon, conn_id).await;
+                        }
                         let ephemeral_client_id = packet
                             .get("clientId")
                             .and_then(Value::as_str)
@@ -508,9 +586,12 @@ pub(super) async fn handle_connection<R, W>(
                             channel_session_id: None,
                             ephemeral_client_id,
                             verified_session_id: None,
+                            display_session_id: None,
+                            display_probe: None,
                             hints,
                         });
                         if let (Some(ctx), Some(sid)) = (mcp_ctx.as_mut(), resumed_session) {
+                            ctx.bind_display_session(&daemon, conn_id, &sid).await;
                             ctx.set_channel_session(
                                 &daemon,
                                 conn_id,
@@ -647,6 +728,9 @@ pub(super) async fn handle_connection<R, W>(
     {
         unbind_channel(&daemon, conn_id, sid);
     }
+    if let Some(ctx) = mcp_ctx.as_mut() {
+        ctx.clear_display_session(&daemon, conn_id).await;
+    }
     if is_openclaw_service {
         let mut guard = daemon
             .openclaw_service
@@ -664,6 +748,23 @@ pub(super) async fn handle_connection<R, W>(
             ok: false,
             reason: Some(REASON_OPENCLAW_GATEWAY_UNAVAILABLE.to_string()),
         });
+    }
+}
+
+fn unbind_display_session(daemon: &LocalDaemonInner, conn_id: u64, session_id: Option<&str>) {
+    let removed = session_id
+        .and_then(|sid| {
+            daemon.update_runtime(sid, |runtime| {
+                runtime
+                    .herdr_display_bindings
+                    .as_mut()
+                    .and_then(|bindings| bindings.remove(&conn_id))
+            })
+        })
+        .flatten()
+        .is_some();
+    if removed {
+        daemon.bump_ui_rev();
     }
 }
 
@@ -761,6 +862,7 @@ async fn resolve_tool_caller(
                 );
                 daemon.bump_ui_rev();
                 if let Some(ctx) = mcp_ctx.as_deref_mut() {
+                    ctx.bind_display_session(daemon, conn_id, &session_id).await;
                     ctx.verified_session_id = Some(session_id.clone());
                     ctx.set_channel_session(daemon, conn_id, chan_tx, &session_id, harness);
                     let mut hints = ctx.hints.clone();

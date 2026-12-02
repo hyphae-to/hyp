@@ -695,6 +695,7 @@ impl SessionRuntime {
             && self.waiters.is_empty()
             && self.channel.is_none()
             && self.attached_transport.is_none()
+            && self.herdr_display_bindings.is_none()
             && self.openclaw_target.is_none()
             && !self.env_file_exported
             && self

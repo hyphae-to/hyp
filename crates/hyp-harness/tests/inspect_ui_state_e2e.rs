@@ -1236,3 +1236,278 @@ async fn wait_subscribe_resolves_herdr_terminal_id_and_tcp_loopback_parity() {
 
     daemon.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_herdr_display_bindings_are_pinned_and_connection_owned() {
+    use hyp_harness::sock::{DaemonReadHalf, DaemonWriteHalf};
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn connect_display(
+        sock: &Path,
+        sid: &str,
+        token: Option<&str>,
+        terminal: &str,
+        pin: Option<i64>,
+    ) -> (BufReader<DaemonReadHalf>, DaemonWriteHalf) {
+        let (r, mut w) = connect_daemon_async(sock).await.unwrap();
+        write_ndjson_line_async(
+            &mut w,
+            &json!({
+                "type": "mcp.hello", "backend": "claude", "sessionId": sid,
+                "sessionToken": token, "terminalId": terminal, "herdrCreatedMs": pin,
+            }),
+        )
+        .await
+        .unwrap();
+        // Capabilities stay responsive while metadata probes run independently.
+        write_ndjson_line_async(&mut w, &json!({"type": "mcp.caps", "id": 99}))
+            .await
+            .unwrap();
+        let mut r = BufReader::new(r);
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            read_bounded_line_async(&mut r, MAX_SOCKET_LINE_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        (r, w)
+    }
+
+    async fn snapshot(sock: &Path) -> Value {
+        Value::Object(
+            rpc(sock, json!({"type": "sessions.summary"}))
+                .await
+                .result
+                .unwrap(),
+        )
+    }
+
+    async fn wait_bindings(sock: &Path, expected: Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = snapshot(sock).await;
+            if snap["sessions"][0]["herdrTerminals"] == expected {
+                return snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "display bindings did not converge: expected {expected}, got {}",
+                snap["sessions"][0]["herdrTerminals"]
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let hc = dir.path().join("hc");
+    std::fs::write(
+        &hc,
+        r#"#!/bin/sh
+[ "$1" = get ] && [ "$2" = --json ] || exit 99
+case "$3" in
+ t-old) pin=1000; app='"claude-code"';;
+ t-new) pin=2000; app='"claude-code"';;
+ t-shell) pin=3000; app=null;;
+ t-slow) exec /bin/sleep 2;;
+ *) exit 98;;
+esac
+printf '{"address":"%s","created_ms":%s,"state":"live","status":{"app":%s,"state":"idle"}}\n' "$3" "$pin" "$app"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = TempDir::new().unwrap();
+    let node = make_local_node("display@local", &state);
+    let daemon = LocalDaemon::start(
+        Arc::clone(&node),
+        None,
+        LocalDaemonConfig {
+            auto_detect_transports: true,
+            herdr_bin: Some(hc.to_string_lossy().into_owned()),
+            t3_default_base_dir: Some(dir.path().join("no-t3")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let sock = daemon.socket_path();
+    let sid = "claude:concurrent";
+    let start = rpc(
+        sock,
+        json!({"type":"session.start", "sessionId":sid, "harness":"claude"}),
+    )
+    .await;
+    let token = start.result.unwrap()["sessionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    node.db()
+        .local()
+        .set_session_handle(sid, Some("pm"), now_ms())
+        .unwrap();
+    // Reproduce the field state: newer backend ID, old pin, old attached wake target.
+    node.db()
+        .local()
+        .merge_session_backend(
+            sid,
+            &json!({"herdrTerminalId":"t-new","herdrCreatedMs":1000}),
+            now_ms(),
+        )
+        .unwrap();
+    let mut wake_target = HerdrTarget::new("t-old");
+    wake_target.created_ms = Some(1000);
+    daemon.register_session_transport(sid, Arc::new(HerdrTransport::new(wake_target)));
+
+    // Neither an asserted native ID, a bad capability, a bare shell, nor a stale
+    // incarnation pin may create a display binding.
+    for (capability, tid, pin) in [
+        (None, "t-new", None),
+        (Some("invalid"), "t-new", None),
+        (Some(token.as_str()), "t-shell", None),
+        (Some(token.as_str()), "t-new", Some(9999)),
+    ] {
+        let conn = connect_display(sock, sid, capability, tid, pin).await;
+        assert!(
+            snapshot(sock).await["sessions"][0]
+                .get("herdrTerminals")
+                .is_none()
+        );
+        drop(conn);
+    }
+
+    let slow = tokio::time::timeout(
+        Duration::from_secs(1),
+        connect_display(sock, sid, Some(&token), "t-slow", None),
+    )
+    .await
+    .expect("metadata probes must not block MCP capabilities");
+    drop(slow); // EOF also cancels probes which have not produced a binding.
+
+    let both =
+        json!([{"terminalId":"t-new","createdMs":2000},{"terminalId":"t-old","createdMs":1000}]);
+    for close_old_first in [true, false] {
+        let old = connect_display(sock, sid, Some(&token), "t-old", None).await;
+        let new = connect_display(sock, sid, Some(&token), "t-new", None).await;
+        let duplicate = connect_display(sock, sid, Some(&token), "t-new", None).await;
+        let snap = wait_bindings(sock, both.clone()).await;
+        assert_eq!(
+            snap["sessions"][0]["herdrTerminalId"], "t-old",
+            "wake routing must stay pinned"
+        );
+        assert_eq!(snap["sessions"][0]["herdrCreatedMs"], 1000);
+        assert_eq!(snap["byHerdrTerminal"]["t-old"], sid);
+        assert_eq!(snap["byHerdrTerminal"]["t-new"], sid);
+        let disk =
+            wait_for_ui_state_rev(&daemon.ui_state_path(), snap["rev"].as_u64().unwrap()).await;
+        assert_eq!(disk["sessions"][0]["herdrTerminals"], both);
+        drop(duplicate);
+        assert_eq!(snapshot(sock).await["sessions"][0]["herdrTerminals"], both);
+        let remaining = if close_old_first {
+            drop(old);
+            let snap = wait_bindings(sock, json!([{"terminalId":"t-new","createdMs":2000}])).await;
+            assert!(snap["byHerdrTerminal"].get("t-old").is_none());
+            new
+        } else {
+            drop(new);
+            let snap = wait_bindings(sock, json!([{"terminalId":"t-old","createdMs":1000}])).await;
+            assert!(snap["byHerdrTerminal"].get("t-new").is_none());
+            old
+        };
+        drop(remaining);
+        let snap = wait_bindings(sock, json!([])).await;
+        assert_eq!(snap["byHerdrTerminal"], json!({}));
+        assert_eq!(snap["sessions"][0]["herdrTerminalId"], "t-old");
+    }
+    // The verified-call path also records display evidence without an ambient
+    // session capability (Claude hooks authenticate the native tool call).
+    let registration = rpc(
+        sock,
+        json!({"type":"call.start", "harness":"claude",
+        "sessionId":sid, "tool":"hyp_mesh", "callId":"display-call"}),
+    )
+    .await;
+    let call_token = registration.result.unwrap()["callToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (r, mut w) = connect_display(sock, sid, None, "t-new", None).await;
+    write_ndjson_line_async(
+        &mut w,
+        &json!({"type":"tool.call", "id":1,
+        "name":"hyp_mesh", "args":{"action":"status"}, "callToken":call_token}),
+    )
+    .await
+    .unwrap();
+    let mut r = r;
+    let line = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_bounded_line_async(&mut r, MAX_SOCKET_LINE_BYTES),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert!(response.get("error").is_none());
+    wait_bindings(sock, json!([{"terminalId":"t-new","createdMs":2000}])).await;
+
+    // A second native session in the same terminal must remain an explicit
+    // conflict, never a recency-based winner in the legacy string map.
+    let other_sid = "claude:other";
+    let other_start = rpc(
+        sock,
+        json!({"type":"session.start", "sessionId":other_sid, "harness":"claude"}),
+    )
+    .await;
+    let other_token = other_start.result.unwrap()["sessionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    node.db()
+        .local()
+        .set_session_handle(other_sid, Some("other"), now_ms())
+        .unwrap();
+    let other = connect_display(sock, other_sid, Some(&other_token), "t-new", None).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let snap = loop {
+        let snap = snapshot(sock).await;
+        if snap["byHerdrTerminal"].get("t-new").is_none() {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "competing identities did not converge"
+        );
+        tokio::task::yield_now().await;
+    };
+    for native_sid in [sid, other_sid] {
+        let session = snap["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["sessionId"] == native_sid)
+            .unwrap();
+        assert_eq!(
+            session["herdrTerminals"],
+            json!([{"terminalId":"t-new","createdMs":2000}])
+        );
+    }
+    drop((r, w));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let snap = snapshot(sock).await;
+        if snap["byHerdrTerminal"]["t-new"] == other_sid {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing one native session must retain the other"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(other);
+    daemon.shutdown();
+}

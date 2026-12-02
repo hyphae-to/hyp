@@ -219,19 +219,6 @@ export default class HyphaePanel extends View {
           snapshot: resolved.snapshot,
         };
       }
-      if (this.overrideSessionId && resolved.snapshot) {
-        const byId = resolveSessionById(resolved.snapshot, this.overrideSessionId);
-        if (byId) {
-          return {
-            terminal: resolved.address,
-            machine: resolved.machine,
-            rawTid: byId.herdrTerminalId ?? resolved.rawTid,
-            sessionId: byId.sessionId,
-            entry: byId,
-            snapshot: resolved.snapshot,
-          };
-        }
-      }
       return {
         terminal: resolved.address,
         machine: resolved.machine,

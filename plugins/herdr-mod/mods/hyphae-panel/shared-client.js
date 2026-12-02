@@ -200,26 +200,39 @@ function compareCandidateRank(a, b, expectedCreatedMs) {
  * Resolves the active Hyphae session for a raw Herdr terminal ID (`"t4g"`),
  * honoring `byHerdrTerminal` and anti-recycle `expectedCreatedMs` pinning.
  */
-export function resolveSessionForTerminal(snapshot, rawTid, expectedCreatedMs = null) {
+export function resolveSessionForTerminal(snapshot, rawTid, expectedCreatedMs = null, machine = null) {
   if (!snapshot || !rawTid) return null;
   const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
-  if (sessions.length === 0) return null;
+  const matchesTerminal = (terminalId) => {
+    const parsed = parseTerminalAddress(terminalId);
+    return parsed.rawTid === rawTid && (!parsed.machine || parsed.machine === machine);
+  };
 
-  const mappedId = snapshot.byHerdrTerminal?.[rawTid];
-  if (mappedId) {
-    const mapped = sessions.find((s) => s.sessionId === mappedId);
-    if (mapped && createdMsMatches(expectedCreatedMs, mapped.herdrCreatedMs)) {
-      return mapped;
-    }
+  // Connection-owned identities are authoritative for a session, including an
+  // empty list after its last connection closes. Never substitute its wake target.
+  const bound = sessions.filter((sess) => Array.isArray(sess.herdrTerminals) &&
+    sess.herdrTerminals.some((binding) => binding && matchesTerminal(binding.terminalId) &&
+      Number.isFinite(expectedCreatedMs) && binding.createdMs === expectedCreatedMs));
+  if (bound.length > 0) {
+    // Two native sessions claiming the same machine/terminal incarnation are
+    // ambiguous. Neither recency nor the legacy winner map can establish ownership.
+    return bound.length === 1 ? bound[0] : null;
+  }
+  if (sessions.some((sess) => Array.isArray(sess.herdrTerminals) &&
+    sess.herdrTerminals.some((binding) => binding && matchesTerminal(binding.terminalId)))) {
+    return null;
   }
 
+  const legacy = sessions.filter((sess) => !Object.hasOwn(sess, "herdrTerminals") &&
+    matchesTerminal(sess.herdrTerminalId) && createdMsMatches(expectedCreatedMs, sess.herdrCreatedMs));
+  const mappedId = snapshot.byHerdrTerminal?.[machine ? `${machine}/${rawTid}` : rawTid] ??
+    snapshot.byHerdrTerminal?.[rawTid];
+  const mapped = legacy.find((sess) => sess.sessionId === mappedId);
+  if (mapped) return mapped;
+
   let best = null;
-  for (const sess of sessions) {
-    if (sess.herdrTerminalId !== rawTid) continue;
-    if (!createdMsMatches(expectedCreatedMs, sess.herdrCreatedMs)) continue;
-    if (!best || compareCandidateRank(sess, best, expectedCreatedMs) > 0) {
-      best = sess;
-    }
+  for (const sess of legacy) {
+    if (!best || compareCandidateRank(sess, best, expectedCreatedMs) > 0) best = sess;
   }
   return best;
 }
@@ -711,11 +724,12 @@ export function createHyphaeClient(host) {
     let expectedCreatedMs = null;
     if (typeof host.terminals === "function") {
       const term = host.terminals().find((x) => x && x.address === parsed.address);
+      if (term?.state && term.state !== "live") return { ...parsed, entry: null, snapshot };
       if (term && Number.isFinite(term.created_ms)) {
         expectedCreatedMs = term.created_ms;
       }
     }
-    const entry = resolveSessionForTerminal(snapshot, parsed.rawTid, expectedCreatedMs);
+    const entry = resolveSessionForTerminal(snapshot, parsed.rawTid, expectedCreatedMs, parsed.machine);
     return { ...parsed, entry, snapshot };
   }
 
