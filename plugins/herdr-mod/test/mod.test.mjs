@@ -137,6 +137,105 @@ test("resolveSessionForTerminal resolves byHerdrTerminal and rejects recycled cr
   assert.equal(resolveSessionById(snapshot, "codex:live")?.handle, "alice");
 });
 
+for (const surface of ["hyphae-pane", "hyphae-panel"]) {
+  test(`${surface}: display identities support concurrent resumes without changing the wake target`, async () => {
+    const { resolveSessionForTerminal: resolve, parseSnapshotJson: parse } =
+      await import(`../mods/${surface}/shared-client.js`);
+    const native = {
+      sessionId: "claude:native", handle: "pm", hasLiveTransport: true,
+      herdrTerminalId: "t-old", herdrCreatedMs: 1000,
+      herdrTerminals: [
+        { terminalId: "t-old", createdMs: 1000 },
+        { terminalId: "t-new", createdMs: 2000 },
+      ],
+    };
+    const snapshot = parse(JSON.stringify({ sessions: [native], byHerdrTerminal: { "t-old": native.sessionId } }));
+    const entry = snapshot.sessions[0];
+    assert.equal(resolve(snapshot, "t-old", 1000)?.sessionId, native.sessionId);
+    assert.equal(resolve(snapshot, "t-new", 2000)?.sessionId, native.sessionId);
+    assert.equal(entry.herdrTerminalId, "t-old", "display lookup preserves the wake identity");
+    assert.equal(resolve(snapshot, "t-new", 3000), null, "recycled terminal cannot use an old connection");
+    assert.equal(resolve(snapshot, "t-new"), null, "connection evidence requires terminal incarnation metadata");
+    for (const [closed, pin] of [["t-old", 1000], ["t-new", 2000]]) {
+      entry.herdrTerminals = native.herdrTerminals.filter((binding) => binding.terminalId !== closed);
+      assert.equal(resolve(snapshot, closed, pin), null, "closed connections cannot fall back to the wake target");
+      const remaining = entry.herdrTerminals[0];
+      assert.equal(resolve(snapshot, remaining.terminalId, remaining.createdMs)?.sessionId, native.sessionId);
+    }
+    entry.herdrTerminals = [];
+    assert.equal(resolve(snapshot, "t-old", 1000), null);
+  });
+
+  test(`${surface}: terminal reuse and machine collisions fail closed`, async () => {
+    const { resolveSessionForTerminal: resolve, createHyphaeClient: create } =
+      await import(`../mods/${surface}/shared-client.js`);
+    const old = { sessionId: "claude:old", herdrTerminals: [{ terminalId: "t1", createdMs: 1000 }] };
+    const fresh = { sessionId: "claude:fresh", herdrTerminals: [{ terminalId: "t1", createdMs: 2000 }] };
+    const snapshot = { sessions: [old, fresh], byHerdrTerminal: { t1: old.sessionId } };
+    assert.equal(resolve(snapshot, "t1", 2000)?.sessionId, fresh.sessionId);
+    old.herdrTerminals[0].createdMs = 2000;
+    assert.equal(resolve(snapshot, "t1", 2000), null, "recency and winner maps cannot disambiguate native sessions");
+    old.herdrTerminals[0].terminalId = "other-host/t1";
+    assert.equal(resolve(snapshot, "t1", 2000, "remote-host")?.sessionId, fresh.sessionId);
+    assert.equal(resolve({ sessions: [old] }, "t1", 2000), null);
+    assert.equal(resolve({ sessions: [old] }, "t1", 2000, "other-host")?.sessionId, old.sessionId);
+    assert.equal(resolve({ sessions: [{ sessionId: "claude:wrong", herdrTerminalId: "t2" }],
+      byHerdrTerminal: { t1: "claude:wrong" } }, "t1"), null, "legacy maps cannot alias unrelated terminals");
+
+    const other = { sessions: [{ sessionId: "claude:other", herdrTerminals: [{ terminalId: "t1", createdMs: 2000 }] }] };
+    const cache = { "remote-host": { snapshot: { sessions: [fresh] } }, "other-host": { snapshot: other } };
+    const client = create({
+      shared: () => cache,
+      terminals: () => [{ address: "t1", created_ms: 9999 },
+        { address: "other-host/t1", created_ms: 2000 }, { address: "remote-host/t1", created_ms: 2000 }],
+    });
+    assert.equal(client.resolveTerminal("remote-host/t1").entry?.sessionId, fresh.sessionId);
+    assert.equal(client.resolveTerminal("other-host/t1").entry?.sessionId, "claude:other");
+    assert.equal(client.resolveTerminal("t1").entry, null);
+    client.dispose();
+  });
+}
+
+test("panel selection cannot bypass terminal incarnation or native-session ambiguity checks", async () => {
+  const hooks = moduleApi.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (["herdr", "gpui-kit", "gpui-base"].includes(specifier)) {
+        return { url: `hyphae-target:${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      const sources = {
+        "hyphae-target:gpui-kit": "export class View {} export const div=()=>null, svg=()=>null, image=()=>null;",
+        "hyphae-target:gpui-base": "export class InputState {} export class Input {} export class ScrollHandle {} export const v_flex=()=>null, h_flex=()=>null;",
+        "hyphae-target:herdr": `
+          export const focused=()=>({terminal:'remote-host/t1'}), terminals=()=>[],
+            layout=()=>null, props=()=>null, run=()=>null, theme=()=>null, home=()=>null,
+            readTextFile=()=>null, watchFolder=()=>null, exec=()=>null, closeOverlay=()=>null,
+            shared=()=>null, setShared=()=>null, checking=()=>true, nextCommand=()=>null;
+        `,
+      };
+      if (sources[url]) return { format: "module", shortCircuit: true, source: sources[url] };
+      return nextLoad(url, context);
+    },
+  });
+  try {
+    const { default: Panel } = await import("../mods/hyphae-panel/main.js?terminal-identity");
+    const panel = new Panel();
+    panel.lastFocusedTerminal = "remote-host/t1";
+    panel.overrideTerminal = "remote-host/t1";
+    panel.overrideSessionId = "claude:stale";
+    const snapshot = { daemon: { online: true }, sessions: [{ sessionId: "claude:stale", herdrTerminalId: "t1" }] };
+    panel.client = { resolveTerminal: () => ({ machine: "remote-host", address: "remote-host/t1", rawTid: "t1", entry: null, snapshot }) };
+    assert.equal(panel.resolveTarget().sessionId, null, "a stale pinned selection cannot re-enable session controls");
+    const entry = { sessionId: "claude:current", herdrTerminals: [{ terminalId: "t1", createdMs: 2000 }] };
+    panel.client.resolveTerminal = () => ({ machine: "remote-host", address: "remote-host/t1", rawTid: "t1", entry, snapshot });
+    assert.equal(panel.resolveTarget().sessionId, entry.sessionId);
+  } finally {
+    hooks.deregister();
+  }
+});
+
 test("formatPillMetrics hides plain shells and formats enrolled, queued, focus, muted, and quarantined states", () => {
   // Unenrolled with 0 subs & 0 queued -> hidden (zero visual clutter)
   const plain = formatPillMetrics({

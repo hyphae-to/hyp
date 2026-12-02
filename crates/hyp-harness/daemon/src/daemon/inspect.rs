@@ -13,7 +13,7 @@ use hyp_session_view::{
 };
 use hyp_store::{MailboxVisibility, format_address};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -658,7 +658,23 @@ impl LocalDaemonInner {
         } else {
             None
         };
-        render_session(node_id, input, details)
+        let mut summary = render_session(node_id, input, details);
+        if let Some(bindings) = self
+            .session_runtime()
+            .get(&sess.id)
+            .and_then(|runtime| runtime.herdr_display_bindings.as_ref())
+        {
+            let identities: BTreeSet<_> = bindings.values().cloned().collect();
+            summary["herdrTerminals"] = json!(
+                identities
+                    .into_iter()
+                    .map(|(terminal_id, created_ms)| {
+                        json!({ "terminalId": terminal_id, "createdMs": created_ms })
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        summary
     }
 
     fn build_single_session_summary_envelope(
@@ -698,10 +714,28 @@ impl LocalDaemonInner {
 
         let mut sessions_json: Vec<Value> = Vec::with_capacity(sessions.len());
         let mut terminal_winners: BTreeMap<String, (HerdrCandidateRank, String)> = BTreeMap::new();
+        let mut display_claims: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for sess in &sessions {
-            sessions_json.push(self.build_session_summary_obj(sess, detail));
-            if let Some(tid) = self.session_herdr_terminal_id(sess) {
+            let summary = self.build_session_summary_obj(sess, detail);
+            let terminal_ids: Vec<String> =
+                match summary.get("herdrTerminals").and_then(Value::as_array) {
+                    Some(bindings) => bindings
+                        .iter()
+                        .filter_map(|binding| binding["terminalId"].as_str().map(str::to_owned))
+                        .collect(),
+                    None => self.session_herdr_terminal_id(sess).into_iter().collect(),
+                };
+            let has_display_bindings = summary.get("herdrTerminals").is_some();
+            sessions_json.push(summary);
+            for tid in terminal_ids {
+                if has_display_bindings {
+                    display_claims
+                        .entry(tid.clone())
+                        .or_default()
+                        .insert(sess.id.clone());
+                    continue;
+                }
                 let rank = self.rank_herdr_candidate(sess, None);
                 let replace = match terminal_winners.get(&tid) {
                     None => true,
@@ -715,10 +749,20 @@ impl LocalDaemonInner {
             }
         }
 
-        let by_herdr_terminal: BTreeMap<String, String> = terminal_winners
+        let mut by_herdr_terminal: BTreeMap<String, String> = terminal_winners
             .into_iter()
             .map(|(tid, (_, sid))| (tid, sid))
             .collect();
+        for (tid, claims) in display_claims {
+            // Connection evidence supersedes legacy wake metadata. A string map
+            // cannot represent competing identities; clients must compare pins.
+            by_herdr_terminal.remove(&tid);
+            if claims.len() == 1 {
+                if let Some(sid) = claims.into_iter().next() {
+                    by_herdr_terminal.insert(tid, sid);
+                }
+            }
+        }
 
         let mut snapshot = json!({
             "schemaVersion": UI_STATE_SCHEMA_VERSION,

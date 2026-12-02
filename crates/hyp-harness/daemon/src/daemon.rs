@@ -583,6 +583,9 @@ struct SessionRuntime {
     waiters: Vec<LiveWaiter>,
     channel: Option<LiveChannel>,
     attached_transport: Option<AttachedPushTransport>,
+    /// Connection-owned display identities, independent of the single wake target.
+    /// Some(empty) prevents falling back to a closed connection's wake identity.
+    herdr_display_bindings: Option<HashMap<u64, (String, i64)>>,
     /// Cached target from persisted backend metadata. Reads do not touch SQLite.
     openclaw_target: Option<(String, String)>,
     /// A verified SessionStart exported the daemon wait token.
