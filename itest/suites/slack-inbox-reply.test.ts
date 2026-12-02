@@ -122,7 +122,7 @@ test("Slack structured inbox and multi-channel replies through compiled MCP", as
     await send({ text: "channel override", channel: "CONE", chatId: "CTWO", replyTo: "100.2" });
     assert.equal(mock.postedMessages.at(-1)?.channel, "CONE");
     for (const extra of [{ text: "missing" }, { reaction: "eyes" }]) {
-      await send({ ...extra, replyTo: "999.1" }, /Multiple Slack channels/);
+      await send({ ...extra, replyTo: "999.1" }, /Unknown Slack timestamp/);
     }
     push(message("CONE", "101.1"));
     push(message("CTWO", "101.1"));

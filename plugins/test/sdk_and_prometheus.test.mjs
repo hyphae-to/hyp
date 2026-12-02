@@ -1924,9 +1924,18 @@ test("Slack replies and reactions resolve inbound timestamps across channels, fa
   assert.equal(slack.posts.at(-1).channel, "CMAIL");
   await slack.post({ text: "override", channel: "COPEN", chatId: "CMAIL", replyTo: "90.2" });
   assert.equal(slack.posts.at(-1).channel, "COPEN");
-  // Unknown references retain the configured default behavior.
-  await slack.post({ text: "miss", replyTo: "999.1" });
+  // A default does not establish which channel an unknown reference belongs to.
+  const beforeMiss = [slack.posts.length, slack.reactions.length];
+  for (const reference of [{ replyTo: "999.1" }, { threadTs: "999.1" }]) {
+    for (const action of [{ text: "miss" }, { reaction: "eyes" }]) {
+      assert.match((await slack.post({ ...action, ...reference })).error.message, /Unknown Slack timestamp/);
+    }
+  }
+  assert.deepEqual([slack.posts.length, slack.reactions.length], beforeMiss);
+  await slack.post({ text: "no reference" });
   assert.equal(slack.posts.at(-1).channel, "CMAIL");
+  await slack.post({ text: "explicit unknown", chatId: "COPEN", replyTo: "999.1" });
+  assert.equal(slack.posts.at(-1).channel, "COPEN");
   slack.deliver(slackEvent("UOWNER", "COPEN", "91.1"), slackEvent("UOWNER", "CMAIL", "91.1"));
   await until(() => slack.events.length === 5, "timestamp collision");
   const before = [slack.posts.length, slack.reactions.length];
@@ -1942,15 +1951,17 @@ test("Slack replies and reactions resolve inbound timestamps across channels, fa
 });
 
 test("Slack unknown reply timestamps preserve single-channel inference and multi-channel refusal", async () => {
-  const slack = await startSlackFixture({ SLACK_ALLOWED_USERS: "UALICE" });
+  const slack = await startSlackFixture({ SLACK_ALLOWED_USERS: "UALICE", SLACK_DEFAULT_CHANNEL: "DONE" });
   slack.deliver(slackEvent("UALICE", "DONE", "92.1"));
   await until(() => slack.events.length === 1, "single DM");
   assert.ok((await slack.post({ text: "single", replyTo: "999.1" })).result);
   assert.equal(slack.posts.at(-1).channel, "DONE");
+  assert.ok((await slack.post({ reaction: "eyes", replyTo: "999.1" })).result);
+  assert.equal(slack.reactions.at(-1).channel, "DONE");
   slack.deliver(slackEvent("UALICE", "DTWO", "92.2"));
   await until(() => slack.events.length === 2, "second DM");
-  assert.match((await slack.post({ text: "unknown", replyTo: "999.1" })).error.message, /Multiple Slack channels/);
-  assert.match((await slack.post({ reaction: "eyes", replyTo: "999.1" })).error.message, /Multiple Slack channels/);
+  assert.match((await slack.post({ text: "unknown", replyTo: "999.1" })).error.message, /Unknown Slack timestamp/);
+  assert.match((await slack.post({ reaction: "eyes", replyTo: "999.1" })).error.message, /Unknown Slack timestamp/);
 });
 
 test("Slack file descriptors and sender names are bounded after redaction", async () => {
@@ -1990,4 +2001,50 @@ test("Slack bounded fields preserve valid Unicode at truncation boundaries", asy
   assert.equal(data.from_name, "N".repeat(255));
   assert.equal(data.text, "T".repeat(3999));
   assert.deepEqual(data.files, [{ id: "I".repeat(127), name: "N".repeat(255), mimetype: "M".repeat(255) }]);
+});
+
+
+test("Slack unknown and evicted unique or ambiguous timestamps cannot select a multi-channel default", async () => {
+  const slack = await startSlackFixture({ SLACK_ALLOWED_CHANNELS: "CONE,CTWO", SLACK_DEFAULT_CHANNEL: "CTWO",
+    SLACK_TOP_LEVEL_CHANNELS: "CONE,CTWO" });
+  const blocked = async (ts, pattern) => {
+    const before = [slack.posts.length, slack.reactions.length];
+    for (const reference of [{ replyTo: ts }, { threadTs: ts }]) {
+      for (const action of [{ text: "do not guess" }, { reaction: "eyes" }, { reaction: "eyes", remove: true }]) {
+        assert.match((await slack.post({ ...reference, ...action })).error.message, pattern);
+      }
+    }
+    assert.deepEqual([slack.posts.length, slack.reactions.length], before);
+  };
+  await blocked("999.1", /Unknown Slack timestamp/);
+  slack.deliver(slackEvent("UOWNER", "CONE", "95.1"), slackEvent("UOWNER", "CONE", "95.2"),
+    slackEvent("UOWNER", "CTWO", "95.2"));
+  await until(() => slack.events.length === 3, "unique and ambiguous cached timestamps");
+  assert.ok((await slack.post({ text: "known", replyTo: "95.1" })).result);
+  assert.equal(slack.posts.at(-1).channel, "CONE");
+  await blocked("95.2", /Ambiguous Slack timestamp/);
+  for (let offset = 0; offset < 2000; offset += 20) {
+    slack.deliver(...Array.from({ length: 20 }, (_, i) => slackEvent("UOWNER", "CTWO", `96.${offset + i + 1}`)));
+    await until(() => slack.events.length === 3 + offset + 20, "bounded eviction traffic batch");
+  }
+  await blocked("95.1", /Unknown Slack timestamp/);
+  await blocked("95.2", /Unknown Slack timestamp/);
+  // The caller can still disambiguate either expired reference explicitly.
+  assert.ok((await slack.post({ text: "explicit", replyTo: "95.1", chatId: "CONE" })).result);
+  assert.equal(slack.posts.at(-1).channel, "CONE");
+  assert.ok((await slack.post({ reaction: "eyes", replyTo: "95.2", channel: "CTWO" })).result);
+  assert.equal(slack.reactions.at(-1).channel, "CTWO");
+});
+
+test("Slack unknown references require exactly one eligible channel, including an unseen configured default", async () => {
+  const empty = await startSlackFixture({ SLACK_ALLOWED_USERS: "UALICE" });
+  for (const action of [{ text: "unknown" }, { reaction: "eyes" }]) {
+    assert.match((await empty.post({ ...action, replyTo: "999.1" })).error.message, /Unknown Slack timestamp/);
+  }
+  assert.deepEqual([empty.posts.length, empty.reactions.length], [0, 0]);
+  const single = await startSlackFixture({ SLACK_ALLOWED_USERS: "UALICE", SLACK_DEFAULT_CHANNEL: "DONE" });
+  assert.ok((await single.post({ text: "sole default", replyTo: "999.1" })).result);
+  assert.equal(single.posts.at(-1).channel, "DONE");
+  assert.ok((await single.post({ reaction: "eyes", replyTo: "999.1" })).result);
+  assert.equal(single.reactions.at(-1).channel, "DONE");
 });
