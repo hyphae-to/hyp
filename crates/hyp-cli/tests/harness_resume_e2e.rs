@@ -20,6 +20,40 @@ use tempfile::TempDir;
 const LIMIT: Duration = Duration::from_secs(8);
 const SID: &str = "claude:resume-native";
 
+fn contains_session_credential(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            matches!(key.as_str(), "channelResume" | "sessionToken")
+                || contains_session_credential(value)
+        }),
+        Value::Array(values) => values.iter().any(contains_session_credential),
+        Value::String(text) => text.match_indices("st_").any(|(index, _)| {
+            text[index + 3..]
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                .count()
+                >= 43
+        }),
+        _ => false,
+    }
+}
+
+#[test]
+fn credential_guard_accepts_tool_notifications_and_detects_private_resume_data() {
+    assert!(!contains_session_credential(
+        &json!({"method":"notifications/tools/list_changed"})
+    ));
+    assert!(contains_session_credential(
+        &json!({"nested":[{"channelResume":{}}]})
+    ));
+    assert!(contains_session_credential(
+        &json!({"nested":{"sessionToken":"redacted"}})
+    ));
+    assert!(contains_session_credential(
+        &json!({"text":format!("embedded st_{} credential", "A".repeat(43))})
+    ));
+}
+
 struct Client {
     process: ManagedProcess,
     input: ChildStdin,
@@ -85,11 +119,14 @@ impl Client {
             let response = self.process.read_json_line(LIMIT);
             // No private daemon capability may escape into host-visible MCP output.
             assert!(
-                !response.to_string().contains("st_"),
+                !contains_session_credential(&response),
                 "session credential leaked to MCP host"
             );
             if response["id"] == self.seq {
                 return response;
+            }
+            if response["method"] == "notifications/tools/list_changed" {
+                continue;
             }
             self.notices.push_back(response);
         }
@@ -110,10 +147,19 @@ impl Client {
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     }
     fn notice(&mut self) {
-        let notice = self
-            .notices
-            .pop_front()
-            .unwrap_or_else(|| self.process.read_json_line(LIMIT));
+        let notice = loop {
+            let notice = self
+                .notices
+                .pop_front()
+                .unwrap_or_else(|| self.process.read_json_line(LIMIT));
+            assert!(
+                !contains_session_credential(&notice),
+                "session credential leaked to MCP host"
+            );
+            if notice["method"] != "notifications/tools/list_changed" {
+                break notice;
+            }
+        };
         assert_eq!(notice["method"], "notifications/claude/channel");
         let text = notice["params"]["content"].as_str().unwrap();
         assert!(text.contains("handle=\"resumed\""));

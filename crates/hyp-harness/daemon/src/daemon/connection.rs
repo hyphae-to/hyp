@@ -79,6 +79,7 @@ pub(super) async fn handle_connection<R, W>(
 {
     let conn_id = daemon.next_seq();
     let mut reader = BufReader::new(read_half);
+    let mut bridge_revision = daemon.bridges.subscribe();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let (chan_tx, mut chan_rx) = mpsc::channel::<ChannelDeliverCommand>(1);
     let (oc_wake_tx, mut oc_wake_rx) = mpsc::unbounded_channel::<OpenClawWakeCommand>();
@@ -95,6 +96,7 @@ pub(super) async fn handle_connection<R, W>(
             Push(Option<Value>),
             ChannelCmd(Option<ChannelDeliverCommand>),
             OpenClawWakeCmd(Option<OpenClawWakeCommand>),
+            BridgeChanged,
             Shutdown,
         }
 
@@ -103,6 +105,7 @@ pub(super) async fn handle_connection<R, W>(
             msg = out_rx.recv() => Ev::Push(msg),
             cmd = chan_rx.recv() => Ev::ChannelCmd(cmd),
             oc_cmd = oc_wake_rx.recv() => Ev::OpenClawWakeCmd(oc_cmd),
+            _ = bridge_revision.changed(), if mcp_ctx.is_some() => Ev::BridgeChanged,
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     Ev::Shutdown
@@ -113,6 +116,14 @@ pub(super) async fn handle_connection<R, W>(
         };
 
         match ev {
+            Ev::BridgeChanged => {
+                if write_ndjson_line_async(&mut write_half, &json!({"type": "mcp.caps_changed"}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Ev::Shutdown => break,
             Ev::Push(Some(pkt)) => {
                 let is_once_done = attached_waiter.as_ref().is_some_and(|(sid, wid)| {

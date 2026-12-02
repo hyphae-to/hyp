@@ -50,6 +50,14 @@ hyp inbox reject <receipt> --mute
 - Verify sender allowlists (`TELEGRAM_ALLOWED_USERS`, `SLACK_ALLOWED_USERS`, `WHATSAPP_ALLOWED_NUMBERS`) are non-empty — all included bridges drop unauthorized senders fail-closed.
 - For `plugins/webhook` and `plugins/prometheus`, verify auth secrets are configured (or `*_ALLOW_UNSIGNED=1` on **loopback only**).
 
+If `hyp_bridge` is missing from the harness tool list:
+
+- Confirm the MCP client and the running node use the same local socket. `hyp mcp <connector.sock>` takes a positional socket path; otherwise it resolves the socket from the environment and local config directory.
+- After bridge startup, refresh the harness's MCP tool list or reconnect its Hyphae server. A fresh `tools/list` queries the daemon's live `mcp.caps`; `hasPlugins: true` exposes `hyp_bridge`. Bridge registration also sends `notifications/tools/list_changed` to connected MCP clients so supporting harnesses can refresh automatically.
+- A temporarily unavailable daemon or slow capability query can return the core-only fallback catalog. The MCP shim accepts late replies and retries failed capability discovery with backoff, then notifies the harness to refresh when discovery recovers.
+- Use `hyp_bridge({ action: "targets" })` to inspect configured targets and ownership. Configured targets appear before any session links them. Empty SQLite `plugin_targets` and `bridge_links` tables mean no primary owner or reader links; they do not prove the plugin failed to register.
+- Treat ownership separately from discovery: `link` claims an unowned target by default; `readOnly: true` adds an observer link without claiming it. Follow the session's authority before linking or handing off a bridge. No link, claim, or access change is needed to list targets.
+
 ### 8. Peer offline, Tailscale stopped/misconfigured, `capability_downgrade_detected`, or `am2_` pairing rejected
 - **Tailscale offline or missing Serve route:** `hyp doctor` and `hyp status` probe `tailscale status --json` and `tailscale serve status --json` (non-blocking, 1.5s budget). If `*.ts.net` peers or `deploymentProvider: "tailscale"` are configured while Tailscale is stopped/logged out, run `tailscale up` (or reconnect the Tailscale app). If `tailscale.serve` warns of a missing HTTPS route, run the printed `tailscale serve --bg --https=<port> http://<bind>` command.
 - **SSH peer (`ssh://`) connection failed:** Verify non-interactive SSH works (`ssh -o BatchMode=yes <target> true`), confirm `hyp` is on remote `PATH` or `~/.local/bin/hyp` (or pass `?bin=/path/to/hyp`), and confirm the remote daemon has `<state_dir>/peer.sock` (`0600`) or loopback `listen.bind` active (`hyp connect` bridges stdio cleanly with zero banner output on stdout).
