@@ -4,7 +4,7 @@
 // Preserves 100% of shipped `mods/pane`: program icon, agent name or terminal title,
 // folder path, agent status (working spinner / Needs you / done dot), and hover
 // split/zoom/close buttons. Reads local Hyphae state via `watchFolder` + `readTextFile`
-// (zero polling, zero spawns) and remote SSH spaces via deduplicated cached `exec`.
+// (with timer recovery, zero spawns) and remote SSH spaces via deduplicated cached `exec`.
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";

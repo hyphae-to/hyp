@@ -47,7 +47,7 @@ Adds a stacked entry (`"stack_with_default": true`) to `~/.gemini/antigravity-cl
 hyp setup --harness herdr --mod
 ```
 
-- **Zero-polling local architecture:** The daemon atomically writes metadata-only `<state_dir>/ui/state.json` (`0600` inside `0700` `ui/`); both mods watch it with Herdr's native `watchFolder` (zero polling, zero subprocess spawns).
+- **Local snapshot architecture:** The daemon atomically writes metadata-only `<state_dir>/ui/state.json` (`0600` inside `0700` `ui/`); both mods use Herdr's native `watchFolder` and reread the snapshot on the existing 10-second timer to recover missed watch events (zero subprocess spawns).
 - **Remote SSH spaces:** Panes sharing a remote host deduplicate fetches via `shared("hyphae.remoteInFlight")` / `shared("hyphae.remoteCache")` and call `hyp inspect --all --json` over SSH.
 - **Safety guarantees:** Copies real directories (macOS FSEvents friendly), never clobbers an existing `cmd-shift-h` keybinding, never modifies shipped layouts (`main`, `terminals`, `win98` — use `--clone-layout herdr-hyphae` instead), refuses to edit symlinked layouts without `--patch-layout`, and never replaces custom pane headers without `--force-layout`.
 

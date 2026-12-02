@@ -22,7 +22,7 @@ Live per-pane Hyphae mesh status pills in every Herdr terminal header paired wit
 
 ## How it behaves
 
-- **Local panes:** Watches `~/.config/hyphae/ui` (or `<stateDir>/ui` from `node.json`, with `~/.config/hyphae/state/ui` fallback) via `watchFolder` + `readTextFile("state.json")` — zero subprocess spawns and zero polling.
+- **Local panes:** Watches `~/.config/hyphae/ui` (or `<stateDir>/ui` from `node.json`, with `~/.config/hyphae/state/ui` fallback) via `watchFolder` + `readTextFile("state.json")` — immediate watch updates plus a snapshot reread on the existing 10-second timer to recover missed events; zero subprocess spawns.
 - **Remote SSH spaces (`maple-relay/t4g`):** Deduplicates fetches across all panes on the same machine via `shared("hyphae.remoteCache")` and refreshes via `exec("hyp", ["inspect", "--all", "--json"], { on: machine })` every 10 s with exponential backoff up to 60 s on error.
 - **Dedicated layouts (Herdr 0.1.18):** A `hyphae-panel` column containing a descendant `hyphae` block takes precedence over the legacy dock. Pill clicks show only that column; its close button hides only that column. An optional user binding to `layout.toggle:hyphae-panel` toggles it; installers preserve existing bindings and custom layouts.
 - **Closing:** Floating `props.overlay` takes precedence. Header and close share the scoped dock ownership check; the legacy panel closes only while its Hyphae tab is active.

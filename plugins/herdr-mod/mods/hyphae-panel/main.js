@@ -1495,7 +1495,7 @@ export default class HyphaePanel extends View {
           div()
             .text_size(11)
             .text_color(t.dim)
-            .child("Enrolled agents appear automatically with zero polling once joined.")
+            .child("Enrolled agents appear automatically once joined.")
         ),
     ];
   }
