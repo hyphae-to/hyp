@@ -20,7 +20,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { after, test } from "node:test";
+import { afterEach, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactSlackInboundData, redactSlackSecrets } from "../slack/redact.mjs";
 
@@ -31,10 +31,10 @@ const SLACK_SCRIPT = join(PLUGINS_DIR, "slack", "index.mjs");
 const TELEGRAM_SCRIPT = join(PLUGINS_DIR, "telegram", "index.mjs");
 
 const cleanups = [];
-after(async () => {
-  for (const fn of cleanups.reverse()) {
-    await fn();
-  }
+afterEach(async () => {
+  // Release subprocesses, sockets and state before the next test. Keeping every
+  // fixture alive until suite teardown accumulates resources on hosted runners.
+  while (cleanups.length) await cleanups.pop()();
 });
 
 async function until(check, label, timeoutMs = 5_000, diagnostics = () => "") {
