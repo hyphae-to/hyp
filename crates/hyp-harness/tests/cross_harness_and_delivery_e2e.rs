@@ -51,6 +51,212 @@ fn open_local_node(node_id: &str, dir: &Path) -> Arc<UnifiedNode> {
     UnifiedNode::open(cfg).unwrap()
 }
 
+#[tokio::test]
+async fn capability_discovery_recovers_from_late_failed_and_offline_queries() {
+    for scenario in [
+        "late",
+        "always-slow",
+        "rpc-error",
+        "malformed",
+        "disconnect",
+        "offline",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind(loopback_zero())
+            .await
+            .unwrap();
+        let socket_path = dir.path().join("connector.addr");
+        let address = format!("{}\n", listener.local_addr().unwrap());
+        if scenario != "offline" {
+            std::fs::write(&socket_path, &address).unwrap();
+        }
+        let (release, delayed) = tokio::sync::oneshot::channel();
+        let (release_relist, delayed_relist) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            assert_eq!(
+                next_channel_fixture_packet(&mut reader).await["type"],
+                "mcp.hello"
+            );
+            let mut request = next_channel_fixture_packet(&mut reader).await;
+            assert_eq!(request["type"], "mcp.caps");
+            match scenario {
+                // Release only after the foreground list has fallen back, with no sleep or
+                // assumption about scheduler speed. The eventual response keeps the original ID.
+                "late" | "always-slow" => delayed.await.unwrap(),
+                "rpc-error" | "malformed" => {
+                    let reply = if scenario == "rpc-error" {
+                        json!({"id":request["id"],"error":{"code":"busy","message":"fixture"}})
+                    } else {
+                        json!({"id":request["id"],"result":{"hasPlugins":"true"}})
+                    };
+                    write_ndjson_line_async(&mut writer, &reply).await.unwrap();
+                    request = next_channel_fixture_packet(&mut reader).await;
+                }
+                "disconnect" => {
+                    drop(reader);
+                    drop(writer);
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (next_reader, next_writer) = stream.into_split();
+                    reader = BufReader::new(next_reader);
+                    writer = next_writer;
+                    assert_eq!(
+                        next_channel_fixture_packet(&mut reader).await["type"],
+                        "mcp.hello"
+                    );
+                    request = next_channel_fixture_packet(&mut reader).await;
+                }
+                "offline" => {}
+                _ => unreachable!(),
+            }
+            assert_eq!(request["type"], "mcp.caps");
+            write_ndjson_line_async(
+                &mut writer,
+                &json!({"id":request["id"],"result":{"hasPlugins":true,"hasKv":false}}),
+            )
+            .await
+            .unwrap();
+            let relist = next_channel_fixture_packet(&mut reader).await;
+            assert_eq!(relist["type"], "mcp.caps");
+            if scenario == "always-slow" {
+                delayed_relist.await.unwrap();
+            }
+            write_ndjson_line_async(
+                &mut writer,
+                &json!({"id":relist["id"],"result":{"hasPlugins":true,"hasKv":false}}),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = TestMcpClient::spawn(McpOptions::new(socket_path.clone()));
+        client.initialize().await;
+        assert_eq!(client.list_tools().await.len(), 4, "{scenario}");
+        if matches!(scenario, "late" | "always-slow") {
+            release.send(()).unwrap();
+        }
+        if scenario == "offline" {
+            std::fs::write(&socket_path, &address).unwrap();
+        }
+        let changed = tokio::time::timeout(Duration::from_secs(3), client.next_message())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{scenario}: capabilities must recover without a manual reconnect")
+            });
+        assert_eq!(
+            changed["method"], "notifications/tools/list_changed",
+            "{scenario}"
+        );
+        assert!(
+            client
+                .list_tools()
+                .await
+                .iter()
+                .any(|name| name == "hyp_bridge"),
+            "{scenario}"
+        );
+        if scenario == "always-slow" {
+            release_relist.send(()).unwrap();
+        }
+        server.await.unwrap();
+        client.close().await;
+    }
+}
+
+#[tokio::test]
+async fn bridge_registration_refreshes_an_existing_mcp_catalog_without_claiming_targets() {
+    struct UnusedPoster;
+    impl BridgePoster for UnusedPoster {
+        fn post<'a>(
+            &'a self,
+            _plugin: &'a str,
+            _target: &'a str,
+            _text: &'a str,
+            _meta: &'a Map<String, Value>,
+        ) -> BoxFuture<'a, Result<Value, (String, String)>> {
+            panic!("discovery must never post to the bridge")
+        }
+    }
+
+    // The node opens IPC before starting subprocess bridges. Model a host that lists tools
+    // during that window, then waits for the protocol's refresh notification.
+    for tcp in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let node = open_local_node("bridge-discovery@box", dir.path());
+        let daemon = if tcp {
+            LocalDaemon::start_tcp(
+                Arc::clone(&node),
+                None,
+                LocalDaemonConfig::default(),
+                dir.path().join("connector.addr"),
+            )
+            .await
+        } else {
+            LocalDaemon::start(Arc::clone(&node), None, LocalDaemonConfig::default()).await
+        }
+        .unwrap();
+        let mut options = McpOptions::new(daemon.socket_path().to_path_buf());
+        options.ephemeral = true;
+        let mut client = TestMcpClient::spawn(options);
+        let initialized = client.initialize().await;
+        assert_eq!(
+            initialized["result"]["capabilities"]["tools"]["listChanged"],
+            true
+        );
+        assert!(
+            !client
+                .list_tools()
+                .await
+                .iter()
+                .any(|name| name == "hyp_bridge")
+        );
+
+        daemon.register_bridge_poster_with_targets(
+            "slack",
+            vec!["pm".into()],
+            Arc::new(UnusedPoster),
+        );
+        let changed = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .expect("late bridge registration must invalidate the host's core-only catalog");
+        assert_eq!(changed["method"], "notifications/tools/list_changed");
+        assert!(
+            client
+                .list_tools()
+                .await
+                .iter()
+                .any(|name| name == "hyp_bridge")
+        );
+        let (text, error) = client
+            .call_tool("hyp_bridge", json!({"action":"targets"}), None)
+            .await;
+        assert!(!error, "target discovery failed: {text}");
+        let targets: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(targets["targets"][0]["configured"], true);
+        assert_eq!(targets["targets"][0]["target"], "pm");
+        assert!(targets["targets"][0]["primarySession"].is_null());
+        assert_eq!(targets["targets"][0]["readers"], json!([]));
+        assert!(
+            node.db()
+                .local()
+                .get_plugin_target("slack", "pm")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            node.db()
+                .local()
+                .bridge_links("slack", "pm")
+                .unwrap()
+                .is_empty()
+        );
+        client.close().await;
+        daemon.stop().await;
+        node.shutdown();
+    }
+}
+
 fn harness_session_payload(harness: HarnessKind, raw_id: &str) -> Value {
     match harness {
         HarnessKind::Antigravity => json!({

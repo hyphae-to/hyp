@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use hyp_node::gates::TrustTier as GateTrustTier;
 use hyp_store::{BridgeLink, MailboxKind, NodeDb, PluginTargetHandoff, parse_address, uuid_v4};
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use super::{
     BoxFuture, DaemonStateLock, InboundItem, LocalDaemon, LocalDaemonInner, invalid_request,
@@ -33,12 +34,25 @@ struct RegisteredBridge {
     targets: Option<Vec<String>>,
 }
 
-#[derive(Default)]
 pub(super) struct BridgeRegistry {
     plugins: Mutex<BTreeMap<String, RegisteredBridge>>,
+    revision: watch::Sender<u64>,
+}
+
+impl Default for BridgeRegistry {
+    fn default() -> Self {
+        Self {
+            plugins: Mutex::new(BTreeMap::new()),
+            revision: watch::channel(0).0,
+        }
+    }
 }
 
 impl BridgeRegistry {
+    pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
     pub(super) fn has_plugins(&self) -> bool {
         !self
             .plugins
@@ -71,6 +85,9 @@ impl BridgeRegistry {
         let targets =
             targets.or_else(|| plugins.get_mut(&key).and_then(|entry| entry.targets.take()));
         plugins.insert(key, RegisteredBridge { poster, targets });
+        drop(plugins);
+        self.revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     fn ensure_configured(&self, plugin: &str, target: &str) -> Result<(), (String, String)> {

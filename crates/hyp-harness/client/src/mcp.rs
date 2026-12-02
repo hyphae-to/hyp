@@ -27,6 +27,7 @@ pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 
 const CAPS_TIMEOUT: Duration = Duration::from_millis(300);
+const CAPS_RECOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CHANNEL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
@@ -484,9 +485,9 @@ fn initialize_result(params: &Map<String, Value>, options: &McpOptions) -> Value
         _ => "2024-11-05",
     };
     let capabilities = if options.channel {
-        json!({ "tools": {}, "experimental": { "claude/channel": {} } })
+        json!({ "tools": { "listChanged": true }, "experimental": { "claude/channel": {} } })
     } else {
-        json!({ "tools": {} })
+        json!({ "tools": { "listChanged": true } })
     };
     let instructions = build_initialize_instructions(
         options,
@@ -519,7 +520,47 @@ fn backend_hint_from_initialize(params: &Map<String, Value>) -> Option<HarnessKi
 
 enum PendingKind {
     ToolsList { jsonrpc_id: Value },
+    CapsRefresh,
     ToolCall { jsonrpc_id: Value },
+}
+
+struct CapsRecovery {
+    retry_at: Option<Instant>,
+    delay: Duration,
+}
+
+impl Default for CapsRecovery {
+    fn default() -> Self {
+        Self {
+            retry_at: None,
+            delay: Duration::from_secs(1),
+        }
+    }
+}
+
+impl CapsRecovery {
+    fn schedule(&mut self) {
+        if self.retry_at.is_none() {
+            self.retry_at = Some(Instant::now() + self.delay);
+            self.delay = (self.delay * 2).min(Duration::from_secs(30));
+        }
+    }
+}
+
+fn parse_caps(result: Option<&Value>) -> Option<McpToolCaps> {
+    let obj = result?.as_object()?;
+    Some(McpToolCaps {
+        has_plugins: obj.get("hasPlugins")?.as_bool()?,
+        has_kv: obj.get("hasKv").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+async fn notify_tools_changed<W: AsyncWrite + Unpin>(stdout: &mut W) -> io::Result<()> {
+    write_stdout_json(
+        stdout,
+        &json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+    )
+    .await
 }
 
 struct PendingReq {
@@ -566,6 +607,10 @@ where
     let mut pending: HashMap<u64, PendingReq> = HashMap::new();
     let mut reconnect_at: Option<Instant> = None;
     let mut stdin_eof = false;
+    let mut tools_list_seen = false;
+    let mut tools_changed_pending = false;
+    let mut caps_recovery = CapsRecovery::default();
+    let mut known_caps = McpToolCaps::default();
 
     async fn connect_daemon(
         options: &McpOptions,
@@ -607,15 +652,18 @@ where
     async fn fail_all_pending<W: AsyncWrite + Unpin>(
         pending: &mut HashMap<u64, PendingReq>,
         stdout: &mut W,
+        known_caps: McpToolCaps,
     ) -> io::Result<()> {
         for (_, req) in pending.drain() {
             let msg = match req.kind {
-                PendingKind::ToolsList { jsonrpc_id } => {
-                    jsonrpc_result(jsonrpc_id, json!({ "tools": select_tools_for_list(false) }))
-                }
+                PendingKind::ToolsList { jsonrpc_id } => jsonrpc_result(
+                    jsonrpc_id,
+                    json!({ "tools": select_tools_for_caps(known_caps) }),
+                ),
                 PendingKind::ToolCall { jsonrpc_id } => {
                     tool_call_result(jsonrpc_id, Value::String(DAEMON_OFFLINE_MSG.into()), true)
                 }
+                PendingKind::CapsRefresh => continue,
             };
             write_stdout_json(stdout, &msg).await?;
         }
@@ -631,6 +679,7 @@ where
             .values()
             .map(|p| p.deadline)
             .chain(reconnect_at)
+            .chain(caps_recovery.retry_at)
             .min();
 
         enum Event {
@@ -678,6 +727,8 @@ where
             Event::StdinLine(None) => {
                 stdin_eof = true;
                 reconnect_at = None;
+                caps_recovery.retry_at = None;
+                pending.retain(|_, req| !matches!(req.kind, PendingKind::CapsRefresh));
                 if pending.is_empty() {
                     return Ok(());
                 }
@@ -685,12 +736,15 @@ where
             Event::DaemonLine(None) | Event::DaemonErr => {
                 conn = None;
                 channel_ready_sent = false;
-                fail_all_pending(&mut pending, &mut stdout).await?;
+                fail_all_pending(&mut pending, &mut stdout, known_caps).await?;
                 if stdin_eof {
                     return Ok(());
                 }
                 if options.channel && initialized {
                     reconnect_at = Some(Instant::now() + CHANNEL_RECONNECT_DELAY);
+                }
+                if tools_list_seen {
+                    caps_recovery.schedule();
                 }
             }
             Event::Timer => {
@@ -703,10 +757,29 @@ where
                 for id in expired_ids {
                     if let Some(req) = pending.remove(&id) {
                         let msg = match req.kind {
-                            PendingKind::ToolsList { jsonrpc_id } => jsonrpc_result(
-                                jsonrpc_id,
-                                json!({ "tools": select_tools_for_list(false) }),
-                            ),
+                            PendingKind::ToolsList { jsonrpc_id } => {
+                                // Keep the correlation alive after serving the responsive fallback:
+                                // a busy daemon can still return the actual capabilities later.
+                                if !stdin_eof {
+                                    pending.insert(
+                                        id,
+                                        PendingReq {
+                                            deadline: now + CAPS_RECOVERY_TIMEOUT,
+                                            kind: PendingKind::CapsRefresh,
+                                        },
+                                    );
+                                }
+                                jsonrpc_result(
+                                    jsonrpc_id,
+                                    json!({ "tools": select_tools_for_caps(known_caps) }),
+                                )
+                            }
+                            PendingKind::CapsRefresh => {
+                                if !stdin_eof {
+                                    caps_recovery.schedule();
+                                }
+                                continue;
+                            }
                             PendingKind::ToolCall { jsonrpc_id } => tool_call_result(
                                 jsonrpc_id,
                                 Value::String("Local hyp daemon timed out".into()),
@@ -732,6 +805,48 @@ where
                         }
                     }
                 }
+                if !stdin_eof && caps_recovery.retry_at.is_some_and(|t| t <= now) {
+                    caps_recovery.retry_at = None;
+                    if !pending
+                        .values()
+                        .any(|req| matches!(req.kind, PendingKind::CapsRefresh))
+                    {
+                        if conn.is_none() {
+                            conn = connect_daemon(
+                                &options,
+                                ephemeral_client_id.as_deref(),
+                                initialized,
+                                channel_resume.as_ref(),
+                                &mut channel_ready_sent,
+                            )
+                            .await;
+                        }
+                        let sent = if let Some(c) = conn.as_mut() {
+                            next_id += 1;
+                            write_ndjson_line_async(
+                                &mut c.writer,
+                                &json!({"type":"mcp.caps", "id":next_id}),
+                            )
+                            .await
+                            .is_ok()
+                        } else {
+                            false
+                        };
+                        if sent {
+                            pending.insert(
+                                next_id,
+                                PendingReq {
+                                    deadline: Instant::now() + CAPS_RECOVERY_TIMEOUT,
+                                    kind: PendingKind::CapsRefresh,
+                                },
+                            );
+                        } else {
+                            conn = None;
+                            channel_ready_sent = false;
+                            caps_recovery.schedule();
+                        }
+                    }
+                }
             }
             Event::DaemonLine(Some(line)) => {
                 let Ok(Value::Object(mut resp)) = serde_json::from_str::<Value>(&line) else {
@@ -741,6 +856,14 @@ where
                 // to the host, model, logs or tool result content.
                 if let Some(resume) = resp.remove("channelResume") {
                     channel_resume = Some(resume);
+                }
+                if resp.get("type").and_then(Value::as_str) == Some("mcp.caps_changed") {
+                    tools_changed_pending = true;
+                    if initialized {
+                        notify_tools_changed(&mut stdout).await?;
+                        tools_changed_pending = false;
+                    }
+                    continue;
                 }
                 if resp.get("type").and_then(Value::as_str) == Some("channel.deliver")
                     && options.channel
@@ -763,26 +886,45 @@ where
                         match req.kind {
                             PendingKind::ToolsList { jsonrpc_id } => {
                                 let caps = if error_val.is_none() {
-                                    let obj = result_val.as_ref().and_then(Value::as_object);
-                                    McpToolCaps {
-                                        has_plugins: obj
-                                            .and_then(|o| o.get("hasPlugins"))
-                                            .and_then(Value::as_bool)
-                                            == Some(true),
-                                        has_kv: obj
-                                            .and_then(|o| o.get("hasKv"))
-                                            .and_then(Value::as_bool)
-                                            == Some(true),
-                                    }
+                                    parse_caps(result_val.as_ref())
                                 } else {
-                                    McpToolCaps::default()
+                                    None
                                 };
-                                let tools = select_tools_for_caps(caps);
+                                if let Some(caps) = caps {
+                                    known_caps = caps;
+                                    caps_recovery = CapsRecovery::default();
+                                    pending.retain(|_, req| {
+                                        !matches!(req.kind, PendingKind::CapsRefresh)
+                                    });
+                                } else if !stdin_eof {
+                                    caps_recovery.schedule();
+                                }
+                                let tools = select_tools_for_caps(known_caps);
                                 write_stdout_json(
                                     &mut stdout,
                                     &jsonrpc_result(jsonrpc_id, json!({ "tools": tools })),
                                 )
                                 .await?;
+                            }
+                            PendingKind::CapsRefresh => {
+                                let caps = error_val
+                                    .is_none()
+                                    .then(|| parse_caps(result_val.as_ref()))
+                                    .flatten();
+                                if let Some(caps) = caps {
+                                    known_caps = caps;
+                                    caps_recovery = CapsRecovery::default();
+                                    pending.retain(|_, req| {
+                                        !matches!(req.kind, PendingKind::CapsRefresh)
+                                    });
+                                    tools_changed_pending = true;
+                                    if initialized && !stdin_eof {
+                                        notify_tools_changed(&mut stdout).await?;
+                                        tools_changed_pending = false;
+                                    }
+                                } else if !stdin_eof {
+                                    caps_recovery.schedule();
+                                }
                             }
                             PendingKind::ToolCall { jsonrpc_id } => {
                                 let msg = if let Some(err) = error_val {
@@ -812,6 +954,10 @@ where
 
                 if method == Some("notifications/initialized") && initialize_seen {
                     initialized = true;
+                    if tools_changed_pending {
+                        notify_tools_changed(&mut stdout).await?;
+                        tools_changed_pending = false;
+                    }
                     if options.channel {
                         if conn.is_none() {
                             conn = connect_daemon(
@@ -903,6 +1049,7 @@ where
                             .await?;
                     }
                     "tools/list" => {
+                        tools_list_seen = true;
                         if conn.is_none() {
                             conn = connect_daemon(
                                 &options,
@@ -928,7 +1075,8 @@ where
                             } else {
                                 conn = None;
                                 channel_ready_sent = false;
-                                let tools = select_tools_for_list(false);
+                                caps_recovery.schedule();
+                                let tools = select_tools_for_caps(known_caps);
                                 write_stdout_json(
                                     &mut stdout,
                                     &jsonrpc_result(jsonrpc_id, json!({ "tools": tools })),
@@ -936,7 +1084,8 @@ where
                                 .await?;
                             }
                         } else {
-                            let tools = select_tools_for_list(false);
+                            caps_recovery.schedule();
+                            let tools = select_tools_for_caps(known_caps);
                             write_stdout_json(
                                 &mut stdout,
                                 &jsonrpc_result(jsonrpc_id, json!({ "tools": tools })),
