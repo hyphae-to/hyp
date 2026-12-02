@@ -273,7 +273,7 @@ export default class HyphaePanel extends View {
   runAction(action, payload, noteOnOk, cx) {
     if (this.busy || checking()) return;
     const target = this.resolveTarget();
-    if (!target.rawTid && !target.sessionId) {
+    if (!target.entry || !target.sessionId) {
       this.statusError = "No active Hyphae session selected.";
       cx.notify();
       return;
@@ -290,9 +290,7 @@ export default class HyphaePanel extends View {
           action,
           {
             machine: target.machine,
-            rawTid: target.rawTid,
             sessionId: target.sessionId,
-            handle: target.entry?.handle ?? null,
           },
           payload
         );

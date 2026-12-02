@@ -1454,6 +1454,59 @@ printf '{"address":"%s","created_ms":%s,"state":"live","status":{"app":%s,"state
     assert!(response.get("error").is_none());
     wait_bindings(sock, json!([{"terminalId":"t-new","createdMs":2000}])).await;
 
+    // Review regression: the display binding and singleton terminal resolver can
+    // identify different native sessions. Inspector controls must use the exact
+    // displayed session ID, as both bundled clients' argv regressions require.
+    let stale_sid = "claude:stale-control";
+    node.db()
+        .local()
+        .merge_session_backend(
+            stale_sid,
+            &json!({"kind":"claude", "herdrTerminalId":"t-new", "herdrCreatedMs":1}),
+            now_ms() + 100_000,
+        )
+        .unwrap();
+    node.db()
+        .local()
+        .set_session_handle(stale_sid, Some("stale-control"), now_ms() + 100_000)
+        .unwrap();
+    let displayed = snapshot(sock).await;
+    assert_eq!(displayed["byHerdrTerminal"]["t-new"], sid);
+    let stale_before = displayed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"] == stale_sid)
+        .unwrap();
+    for request in [
+        json!({"type":"session.focus", "sessionId":sid, "enabled":true}),
+        json!({"type":"session.mute", "sessionId":sid, "source":"#control-regression"}),
+        json!({"type":"session.rule", "sessionId":sid, "source":"reviewer/control", "urgency":"interrupt"}),
+    ] {
+        let control = rpc(sock, request).await;
+        assert!(control.ok, "{control:?}");
+    }
+    let after_control = snapshot(sock).await;
+    let sessions = after_control["sessions"].as_array().unwrap();
+    let current = sessions.iter().find(|s| s["sessionId"] == sid).unwrap();
+    let stale = sessions
+        .iter()
+        .find(|s| s["sessionId"] == stale_sid)
+        .unwrap();
+    assert_eq!(current["focusMode"], true);
+    assert_eq!(current["counts"]["mutedRules"], 1);
+    assert_eq!(current["herdrTerminalId"], "t-old");
+    assert_eq!(current["herdrCreatedMs"], 1000);
+    assert_eq!(
+        current["herdrTerminals"],
+        json!([{"terminalId":"t-new","createdMs":2000}])
+    );
+    assert_eq!(stale["focusMode"], false);
+    assert_eq!(
+        stale, stale_before,
+        "controls must leave the stale terminal claimant unchanged"
+    );
+
     // A second native session in the same terminal must remain an explicit
     // conflict, never a recency-based winner in the legacy string map.
     let other_sid = "claude:other";
