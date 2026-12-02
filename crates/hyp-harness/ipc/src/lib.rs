@@ -7,6 +7,7 @@ pub mod kv_auth;
 pub mod paths;
 pub mod protocol;
 pub mod sock;
+pub mod summary;
 
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};

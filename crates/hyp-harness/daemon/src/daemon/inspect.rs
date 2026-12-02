@@ -6,6 +6,7 @@ use super::{
     UI_PROJECTOR_DEBOUNCE_MS, UI_STATE_SCHEMA_VERSION, is_valid_session_id, is_valid_terminal_id,
     read_bounded_line_async, write_ndjson_line_async,
 };
+use hyp_harness_ipc::summary::write_summary_async;
 use hyp_node::delivery::{DeliveryRule, DeliveryUrgency, muted_count};
 use hyp_session_view::{
     BridgeTarget, Channel, Mute, QueuedItem, Rule, SessionCounts, SessionDetails, SessionViewInput,
@@ -943,6 +944,7 @@ pub(super) async fn run_inspect_watch<R, W>(
         }
     };
 
+    let chunks = packet.get("responseChunks").and_then(Value::as_bool) == Some(true);
     let mut rev_rx = daemon.subscribe_ui_rev();
     let initial = build_inspect_snapshot_packet(daemon, &sel, detail, include_kv);
     let mut last_sent_rev = initial
@@ -951,7 +953,10 @@ pub(super) async fn run_inspect_watch<R, W>(
         .unwrap_or_else(|| *rev_rx.borrow_and_update());
     let _ = rev_rx.borrow_and_update();
 
-    if write_ndjson_line_async(write_half, &initial).await.is_err() {
+    if !matches!(
+        write_summary_async(write_half, &initial, chunks).await,
+        Ok(true)
+    ) {
         return;
     }
 
@@ -1019,7 +1024,10 @@ pub(super) async fn run_inspect_watch<R, W>(
                 }
                 let snap = build_inspect_snapshot_packet(daemon, &sel, detail, include_kv);
                 last_sent_rev = snap.get("rev").and_then(Value::as_u64).unwrap_or(latest);
-                if write_ndjson_line_async(write_half, &snap).await.is_err() {
+                if !matches!(
+                    write_summary_async(write_half, &snap, chunks).await,
+                    Ok(true)
+                ) {
                     break;
                 }
             }

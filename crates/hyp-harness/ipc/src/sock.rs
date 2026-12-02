@@ -9,6 +9,7 @@
 //!   `tokio::net::TcpStream` on Windows) with bounded NDJSON line reading for
 //!   `hyp mcp`, `hyp wait`, and `hyp watch`.
 
+use crate::summary::{is_summary_request, read_summary_async, read_summary_sync, summary_request};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -112,13 +113,15 @@ pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 #[derive(Debug, Error)]
 pub enum SockError {
+    #[error("Daemon protocol error: {0}")]
+    Protocol(String),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("NDJSON line exceeded maximum size of {max} bytes")]
     LineTooLarge { max: usize },
     #[error("Invalid UTF-8 in NDJSON frame")]
     InvalidUtf8,
-    #[error("JSON serialization error: {0}")]
+    #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Timed out after {0:?}")]
     Timeout(Duration),
@@ -127,6 +130,7 @@ pub enum SockError {
 /// Result of a single-shot `connector.sock` RPC call (matches `DaemonRpcResult` in `src/hooks.ts`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DaemonRpcResult {
+    pub code: Option<String>,
     pub ok: bool,
     pub result: Option<Map<String, Value>>,
     pub error: Option<String>,
@@ -135,6 +139,7 @@ pub struct DaemonRpcResult {
 impl DaemonRpcResult {
     pub fn fail() -> Self {
         Self {
+            code: None,
             ok: false,
             result: None,
             error: None,
@@ -143,14 +148,40 @@ impl DaemonRpcResult {
 
     pub fn err(msg: impl Into<String>) -> Self {
         Self {
+            code: None,
             ok: false,
             result: None,
             error: Some(msg.into()),
         }
     }
 
+    pub fn coded_err(code: &str, msg: impl Into<String>) -> Self {
+        let mut res = Self::err(msg);
+        res.code = Some(code.to_owned());
+        res
+    }
+
+    fn read_error(err: SockError) -> Self {
+        let code = match &err {
+            SockError::LineTooLarge { .. } => "response_too_large",
+            SockError::Io(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                "timeout"
+            }
+            SockError::Timeout(_) => "timeout",
+            SockError::Io(_) => "read_failed",
+            _ => "invalid_response",
+        };
+        Self::coded_err(code, err.to_string())
+    }
+
     pub fn ok(result: Map<String, Value>) -> Self {
         Self {
+            code: None,
             ok: true,
             result: Some(result),
             error: None,
@@ -336,18 +367,22 @@ pub async fn write_ndjson_line_async(
 /// Parses a single-shot daemon RPC response line into `DaemonRpcResult`.
 pub fn parse_rpc_response_line(line: &str) -> DaemonRpcResult {
     let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(line) else {
-        return DaemonRpcResult::fail();
+        return DaemonRpcResult::coded_err("invalid_response", "Invalid daemon JSON response");
     };
     match obj.get("ok").and_then(Value::as_bool) {
         Some(true) => match obj.remove("result") {
             Some(Value::Object(res)) => DaemonRpcResult::ok(res),
-            _ => DaemonRpcResult::fail(),
+            _ => DaemonRpcResult::coded_err("invalid_response", "Invalid daemon response envelope"),
         },
         Some(false) => match obj.remove("error") {
-            Some(Value::String(err)) => DaemonRpcResult::err(err),
-            _ => DaemonRpcResult::fail(),
+            Some(Value::String(err)) => {
+                let mut res = DaemonRpcResult::err(err);
+                res.code = obj.get("code").and_then(Value::as_str).map(str::to_owned);
+                res
+            }
+            _ => DaemonRpcResult::coded_err("invalid_response", "Invalid daemon response envelope"),
         },
-        None => DaemonRpcResult::fail(),
+        None => DaemonRpcResult::coded_err("invalid_response", "Invalid daemon response envelope"),
     }
 }
 
@@ -484,18 +519,26 @@ pub async fn connect_daemon_async(
 }
 
 fn daemon_rpc_sync_on_stream<S: Read + Write>(mut stream: S, packet: &Value) -> DaemonRpcResult {
-    let Ok(mut payload) = serde_json::to_vec(packet) else {
-        return DaemonRpcResult::fail();
+    let mut payload = match serde_json::to_vec(&summary_request(packet)) {
+        Ok(payload) => payload,
+        Err(e) => return DaemonRpcResult::coded_err("invalid_request", e.to_string()),
     };
     payload.push(b'\n');
-    if stream.write_all(&payload).is_err() {
-        return DaemonRpcResult::fail();
+    if let Err(e) = stream.write_all(&payload) {
+        return DaemonRpcResult::coded_err("write_failed", e.to_string());
     }
-
     let mut reader = BufReader::new(stream);
-    match read_bounded_line_sync(&mut reader, MAX_SOCKET_LINE_BYTES) {
+    let response = if is_summary_request(packet) {
+        read_summary_sync(&mut reader)
+    } else {
+        read_bounded_line_sync(&mut reader, MAX_SOCKET_LINE_BYTES)
+    };
+    match response {
         Ok(Some(line)) => parse_rpc_response_line(&line),
-        _ => DaemonRpcResult::fail(),
+        Ok(None) => {
+            DaemonRpcResult::coded_err("empty_response", "Daemon closed without a response")
+        }
+        Err(e) => DaemonRpcResult::read_error(e),
     }
 }
 
@@ -532,7 +575,7 @@ pub fn daemon_rpc_sync(socket_path: &Path, packet: &Value, timeout: Duration) ->
         #[cfg(unix)]
         Ok(DaemonSyncStream::Unix(stream)) => daemon_rpc_sync_on_stream(stream, packet),
         Ok(DaemonSyncStream::Tcp(stream)) => daemon_rpc_sync_on_stream(stream, packet),
-        Err(_) => DaemonRpcResult::fail(),
+        Err(e) => DaemonRpcResult::coded_err("connect_failed", e.to_string()),
     }
 }
 
@@ -621,21 +664,32 @@ pub async fn daemon_rpc_async(
     timeout: Duration,
 ) -> DaemonRpcResult {
     let fut = async {
-        let (read_half, mut write_half) = connect_daemon_async(socket_path).await.ok()?;
-        write_ndjson_line_async(&mut write_half, packet)
-            .await
-            .ok()?;
+        let (read_half, mut write_half) = match connect_daemon_async(socket_path).await {
+            Ok(pair) => pair,
+            Err(e) => return DaemonRpcResult::coded_err("connect_failed", e.to_string()),
+        };
+        if let Err(e) = write_ndjson_line_async(&mut write_half, &summary_request(packet)).await {
+            return DaemonRpcResult::coded_err("write_failed", e.to_string());
+        }
         let mut reader = tokio::io::BufReader::new(read_half);
-        let line = read_bounded_line_async(&mut reader, MAX_SOCKET_LINE_BYTES)
-            .await
-            .ok()??;
-        Some(parse_rpc_response_line(&line))
+        let response = if is_summary_request(packet) {
+            read_summary_async(&mut reader).await
+        } else {
+            read_bounded_line_async(&mut reader, MAX_SOCKET_LINE_BYTES).await
+        };
+        match response {
+            Ok(Some(line)) => parse_rpc_response_line(&line),
+            Ok(None) => {
+                DaemonRpcResult::coded_err("empty_response", "Daemon closed without a response")
+            }
+            Err(e) => DaemonRpcResult::read_error(e),
+        }
     };
     tokio::time::timeout(timeout, fut)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(DaemonRpcResult::fail)
+        .unwrap_or_else(|_| {
+            DaemonRpcResult::coded_err("timeout", format!("Daemon RPC timed out after {timeout:?}"))
+        })
 }
 
 #[cfg(test)]
@@ -828,6 +882,33 @@ mod tests {
             Duration::from_millis(100),
         );
         assert!(!res.ok);
+    }
+
+    #[tokio::test]
+    async fn rpc_timeouts_preserve_failure_code_for_both_clients() {
+        for synchronous in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let path = PathBuf::from(format!("tcp://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                std::future::pending::<()>().await;
+                drop(stream);
+            });
+            let packet = serde_json::json!({"type":"sessions.summary"});
+            let timeout = Duration::from_millis(50);
+            let res = if synchronous {
+                tokio::task::spawn_blocking(move || daemon_rpc_sync(&path, &packet, timeout))
+                    .await
+                    .unwrap()
+            } else {
+                daemon_rpc_async(&path, &packet, timeout).await
+            };
+            server.abort();
+            let _ = server.await;
+            assert!(!res.ok);
+            assert_eq!(res.code.as_deref(), Some("timeout"));
+            assert!(res.error.is_some());
+        }
     }
 
     #[tokio::test]

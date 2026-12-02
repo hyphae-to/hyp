@@ -26,9 +26,10 @@ use clap::Args;
 use hyp_harness_client::wait::{infer_herdr_terminal_from_env, infer_session_id_from_env};
 #[cfg(unix)]
 use hyp_harness_ipc::sock::{
-    MAX_SOCKET_LINE_BYTES, connect_daemon_async, daemon_rpc_sync, default_socket_path,
-    read_bounded_line_async, write_ndjson_line_async,
+    connect_daemon_async, daemon_rpc_sync, default_socket_path, write_ndjson_line_async,
 };
+#[cfg(unix)]
+use hyp_harness_ipc::summary::read_summary_async;
 use hyp_mycelium::ColorMode;
 use serde_json::Value;
 #[cfg(any(unix, test))]
@@ -1558,7 +1559,7 @@ fn spawn_watch_thread(
 
                 if let Err(e) = write_ndjson_line_async(
                     &mut write_half,
-                    &json!({ "type": "inspect.watch", "detail": "full" }),
+                    &json!({ "type": "inspect.watch", "detail": "full", "responseChunks": true }),
                 )
                 .await
                 {
@@ -1584,15 +1585,25 @@ fn spawn_watch_thread(
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    let line = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        read_bounded_line_async(&mut reader, MAX_SOCKET_LINE_BYTES),
-                    )
-                    .await;
+                    // Keep partial lines/chunks alive while checking the stop flag.
+                    let read = read_summary_async(&mut reader);
+                    tokio::pin!(read);
+                    let line = loop {
+                        match tokio::time::timeout(Duration::from_millis(250), &mut read).await {
+                            Err(_) if stop.load(Ordering::Relaxed) => return,
+                            Err(_) => continue,
+                            Ok(line) => break line,
+                        }
+                    };
                     match line {
-                        Err(_) => continue, // wake periodically to observe stop flag cleanly
-                        Ok(Ok(Some(raw))) => {
+                        Ok(Some(raw)) => {
                             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                                if val["type"] == "inspect.error" {
+                                    break format!(
+                                        "Watch error: {}: {}",
+                                        val["code"], val["error"]
+                                    );
+                                }
                                 if !saw_snapshot {
                                     saw_snapshot = true;
                                     attempt = 0;
@@ -1602,8 +1613,8 @@ fn spawn_watch_thread(
                                 }
                             }
                         }
-                        Ok(Ok(None)) => break "Daemon disconnected".to_string(),
-                        Ok(Err(e)) => break format!("Watch error: {e}"),
+                        Ok(None) => break "Daemon disconnected".to_string(),
+                        Err(e) => break format!("Watch error: {e}"),
                     }
                 };
 
@@ -2554,5 +2565,50 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
         server.join().unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn watch_thread_keeps_partial_chunks_across_stop_checks() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let path = PathBuf::from(format!("tcp://{}", listener.local_addr().unwrap()));
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["responseChunks"], true);
+            let data = json!({"type":"inspect.snapshot", "rev":7, "sessions":[]}).to_string();
+            let split = data.len() / 2;
+            let first =
+                json!({"type":"summary.chunk","index":0,"data":&data[..split],"last":false})
+                    .to_string();
+            // Delay mid-frame and between frames past the watcher's 250ms stop check.
+            let half = first.len() / 2;
+            stream.write_all(&first.as_bytes()[..half]).unwrap();
+            thread::sleep(Duration::from_millis(350));
+            writeln!(stream, "{}", &first[half..]).unwrap();
+            thread::sleep(Duration::from_millis(350));
+            writeln!(
+                stream,
+                "{}",
+                json!({"type":"summary.chunk","index":1,"data":&data[split..],"last":true})
+            )
+            .unwrap();
+        });
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_watch_thread(path, tx, Arc::clone(&stop));
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        server.join().unwrap();
+        match event {
+            WatchEvent::Snapshot(value) => assert_eq!(value["rev"], 7),
+            WatchEvent::Disconnected { reason, .. } => panic!("lost partial summary: {reason}"),
+        }
     }
 }
