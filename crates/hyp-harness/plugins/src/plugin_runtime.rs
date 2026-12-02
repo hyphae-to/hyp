@@ -215,7 +215,7 @@ impl NodeAdapterHost for NodePluginHost {
                         ),
                     });
                 };
-                let rendered = render_bridge_cloudevent(&event);
+                let rendered = store_bridge_cloudevent(&event);
                 let delivered = daemon
                     .deliver_bridge_inbound(&self.plugin_id, to, &event.id, &rendered)
                     .await
@@ -303,7 +303,7 @@ impl NodeAdapterHost for NodePluginHost {
             }
             if !res.deduplicated && self.kind == AdapterKind::Bridge {
                 if let Some(daemon) = self.daemon.as_ref().and_then(Weak::upgrade) {
-                    let rendered = render_bridge_cloudevent(&event);
+                    let rendered = store_bridge_cloudevent(&event);
                     if let Ok(delivered) = daemon
                         .deliver_bridge_inbound(&self.plugin_id, to, &event.id, &rendered)
                         .await
@@ -395,6 +395,18 @@ impl BridgePoster for SupervisorBridgePoster {
                 })
         })
     }
+}
+
+/// Slack mailbox rows retain only a bounded projection beside the existing rendered body.
+fn store_bridge_cloudevent(event: &ProtoCloudEvent) -> String {
+    let text = render_bridge_cloudevent(event);
+    let is_slack = event.event_type.starts_with("com.slack.message.")
+        || event.event_type == "com.slack.email"
+        || event.event_type == "com.slack.block.action";
+    if let Some(data) = event.data.as_ref().filter(|_| is_slack) {
+        return hyp_node::delivery::bridge_metadata::encode_slack_bridge_body(&text, data);
+    }
+    text
 }
 
 /// Renders an inbound bridge CloudEvent body without repeating `[plugin:target]`

@@ -207,6 +207,7 @@ pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
     ];
 
     if caps.has_plugins {
+        tools[0]["inputSchema"]["properties"]["channel"] = s.clone();
         tools.push(json!({
             "name": "hyp_bridge",
             "description": "List, link (auto-claims primary if unowned unless readOnly:true), unlink, or hand off local chat/webhook bridge targets.",
@@ -1380,6 +1381,11 @@ mod tests {
         assert_eq!(send_props["remove"]["type"], json!("boolean"));
         assert_eq!(send_props["replyTo"]["type"], json!("string"));
         assert_eq!(send_props["chatId"]["type"], json!("string"));
+        assert!(send_props.get("channel").is_none());
+        assert_eq!(
+            with_bridge[0]["inputSchema"]["properties"]["channel"]["type"],
+            json!("string")
+        );
 
         let warning = hyp_harness_ipc::protocol::UNTRUSTED_PROVENANCE;
         let inbox_description = core[1]["description"].as_str().unwrap();

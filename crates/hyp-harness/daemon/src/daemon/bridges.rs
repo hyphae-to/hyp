@@ -378,6 +378,9 @@ impl LocalDaemonInner {
         if let Some(thread_ts) = args.get("threadTs") {
             meta.insert("threadTs".into(), thread_ts.clone());
         }
+        if let Some(channel) = args.get("channel").filter(|v| !v.is_null()) {
+            meta.insert("channel".into(), channel.clone());
+        }
         if let Some(chat_id) = args.get("chatId").filter(|v| !v.is_null()) {
             meta.insert("chatId".into(), chat_id.clone());
         }

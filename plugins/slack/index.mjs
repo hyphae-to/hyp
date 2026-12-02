@@ -123,6 +123,17 @@ if (allowedChannels) {
 }
 const admittedDms = new Map();
 const lastTsByChannel = new Map();
+// A collision remains ambiguous until the entire timestamp is evicted. Never evict
+// just one channel of a collision and accidentally turn it into a unique match.
+const inboundChannelsByTs = new Map();
+function rememberInbound(channel, ts) {
+  if (!isTimestamp(ts)) return;
+  const previous = inboundChannelsByTs.get(ts);
+  const resolved = previous === undefined || previous === channel ? channel : null;
+  inboundChannelsByTs.delete(ts);
+  inboundChannelsByTs.set(ts, resolved);
+  if (inboundChannelsByTs.size > 2000) inboundChannelsByTs.delete(inboundChannelsByTs.keys().next().value);
+}
 const lastReactionByMsg = new Map();
 
 function chunkText(text, maxLen = 3900) {
@@ -240,7 +251,17 @@ const mesh = new MeshPluginClient({
     const text = typeof params.text === "string" ? params.text.trim() : "";
     if (!hasReaction && !hasRemoveReaction && !text) throw new Error("text or reaction is required");
     const allowlist = readAllowlist();
-    let channel = pickNonEmpty(params.channel, params.chatId, params.to, defaultChannel);
+    const replyTo = typeof params.replyTo === "string" && params.replyTo.trim() ? params.replyTo.trim() : undefined;
+    const explicitThreadTs =
+      typeof params.threadTs === "string" && params.threadTs.trim() ? params.threadTs.trim() : undefined;
+    let channel = pickNonEmpty(params.channel, params.chatId, params.to);
+    const reference = replyTo || explicitThreadTs;
+    if (!channel && reference) {
+      const resolved = inboundChannelsByTs.get(reference);
+      if (resolved === null) throw new Error("Ambiguous Slack timestamp; specify an explicit channel or chatId");
+      if (resolved) channel = resolved;
+    }
+    channel ||= defaultChannel;
     if (!channel) {
       const candidates = new Set([...seenAllowedChannels, ...admittedDms.keys(), ...(allowlist?.channels ?? [])]);
       const eligible = [...candidates].filter((candidate) => canPostTo(candidate, allowlist));
@@ -262,9 +283,6 @@ const mesh = new MeshPluginClient({
       );
     }
 
-    const replyTo = typeof params.replyTo === "string" && params.replyTo.trim() ? params.replyTo.trim() : undefined;
-    const explicitThreadTs =
-      typeof params.threadTs === "string" && params.threadTs.trim() ? params.threadTs.trim() : undefined;
     const threadTs = explicitThreadTs || replyTo;
 
     let didReact = false;
@@ -398,9 +416,16 @@ function admittedSender(user, channel, isDm, allowlist) {
     (!allowedUsers || allowedUsers.has(user)) && (!allowedChannels || allowedChannels.has(channel));
 }
 
+// Keep JSON strings valid for the Rust receiver when a UTF-16 limit bisects an emoji.
+function truncateField(value, limit) {
+  const clipped = value.slice(0, limit);
+  const last = clipped.charCodeAt(clipped.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? clipped.slice(0, -1) : clipped;
+}
+
 function fileMetadata(files) {
   if (!Array.isArray(files)) return [];
-  return files.filter((file) => file && typeof file === "object" && !Array.isArray(file)).map((file) => ({
+  return files.filter((file) => file && typeof file === "object" && !Array.isArray(file)).slice(0, 10).map((file) => ({
     ...Object.fromEntries(["id", "name", "mimetype"]
       .filter((key) => typeof file[key] === "string").map((key) => [key, file[key]])),
     ...(Number.isSafeInteger(file.size) && file.size >= 0 ? { size: file.size } : {}),
@@ -426,6 +451,7 @@ const handleClick = slackChoiceHandler({
   update: (params) => slackApi("chat.update", botToken, params),
   send: async (event) => {
     await mesh.send(target, event);
+    rememberInbound(event.data.channel, event.data.ts);
     if (event.data.channel_type === "dm") admittedDms.set(event.data.channel, event.data.user);
     else seenAllowedChannels.add(event.data.channel);
   },
@@ -507,6 +533,7 @@ async function handleEnvelope(envelope) {
     seenAllowedChannels.add(channel);
   }
   if (ts && channel) {
+    rememberInbound(channel, ts);
     lastTsByChannel.set(channel, ts);
     if (lastTsByChannel.size > 1000) {
       lastTsByChannel.delete(lastTsByChannel.keys().next().value);
@@ -541,11 +568,19 @@ async function handleEnvelope(envelope) {
       ...(!email && ev.subtype === "file_share" ? { files: fileMetadata(ev.files) } : {}),
     }),
   };
-  event.data.text = event.data.text.slice(0, 4000);
+  event.data.text = truncateField(event.data.text, 4000);
+  if (typeof event.data.from_name === "string") event.data.from_name = truncateField(event.data.from_name, 256);
+  if (Array.isArray(event.data.files)) {
+    for (const file of event.data.files) {
+      for (const key of ["id", "name", "mimetype"]) {
+        if (typeof file[key] === "string") file[key] = truncateField(file[key], key === "id" ? 128 : 256);
+      }
+    }
+  }
   if (email) {
-    event.data.email_from = event.data.email_from.slice(0, 256);
-    event.data.email_from_name = event.data.email_from_name.slice(0, 256);
-    event.data.email_subject = event.data.email_subject.slice(0, 512);
+    event.data.email_from = truncateField(event.data.email_from, 256);
+    event.data.email_from_name = truncateField(event.data.email_from_name, 256);
+    event.data.email_subject = truncateField(event.data.email_subject, 512);
   }
   try { await mesh.send(target, event); } catch (error) { seen.delete(dedupKey); throw error; }
 }
