@@ -379,13 +379,15 @@ Set `SLACK_ALLOWLIST_FILE` to the path of a local JSON file to give permitted se
 {
   "owner": { "id": "UDEMOOWNER", "name": "Demo Owner" },
   "allowed": [{ "id": "UDEMOMEMBER", "name": "Demo Member" }],
-  "channels": ["CDEMOREVIEWS"]
+  "channels": ["CDEMOREVIEWS"],
+  "open_channels": ["CDEMOFEED"],
+  "email_channel": "CDEMOMAIL"
 }
 ```
 
 Use one owner and distinct user IDs in `allowed`. The bridge forwards the configured display name as `data.from_name` and the corresponding `data.role` as `owner` or `allowed`. Env-only senders retain their Slack user IDs and have no role or name assigned.
 
-The bridge rereads the file for each incoming message and outbound post. A missing, unreadable, or malformed configured file blocks delivery until corrected. When env lists are also set, they still restrict the file's permissions. Channel messages must match the configured sender and channel lists. A DM from a permitted sender can arrive in its own conversation even when that conversation is outside the channel allowlist. With only `SLACK_ALLOWED_CHANNELS` set in the environment and no env sender list, DMs are still limited to the conversation IDs explicitly listed there. With no file or env allowlists, `SLACK_ALLOW_ALL=1` explicitly permits any workspace sender.
+The bridge rereads the file for each incoming message and outbound post. A missing, unreadable, or malformed configured file blocks delivery until corrected. For the ordinary sender/channel rules, env lists also restrict the file's permissions. Ordinary channel messages outside `open_channels` must match the configured sender and channel lists. A DM from a permitted sender can arrive in its own conversation even when that conversation is outside the channel allowlist. With only `SLACK_ALLOWED_CHANNELS` set in the environment and no env sender list, DMs are still limited to the conversation IDs explicitly listed there. With no file or env allowlists, `SLACK_ALLOW_ALL=1` explicitly permits any workspace sender.
 
 Replies can target a DM conversation that passed the incoming filters while its sender remains permitted. For regular channels, outbound posts must use a permitted channel. With env configuration alone, the outbound channel must be configured or previously observed.
 
@@ -396,6 +398,18 @@ Mentions start a followed thread. The bridge also follows threads where the auth
 If an allowed reply arrives for an unknown thread, the bridge requests the single root message with `conversations.history` and checks that the same bot authored it. This lookup needs `channels:history` or `groups:history` and channel membership. An unavailable, mismatched, or differently authored root leaves the thread unfollowed.
 
 Set `SLACK_TOP_LEVEL_CHANNELS` to a comma-separated list of channel IDs to also forward ordinary top-level messages there. Sender and channel allowlists still apply. Other channels retain mention and followed-thread delivery.
+
+#### Open channels and incoming email
+
+The optional `open_channels` array and `email_channel` string live in the same `SLACK_ALLOWLIST_FILE` JSON. Both accept Slack channel/conversation IDs (`C…`, `G…`, or `D…`); omit either field to keep its feature disabled. They are reloaded with the rest of the file. Invalid values block delivery. These are explicit inbound opt-ins, independent of `channels`, `SLACK_ALLOWED_USERS`, and `SLACK_ALLOWED_CHANNELS`; they do not grant outbound posting permission or authorize interactive choices.
+
+In `open_channels`, all ordinary new messages arrive: top-level posts, replies to any thread, people without a mention, other bots, and integrations. Configured people keep their file-assigned name and role. Unknown people and bots carry `untrusted: true` and an empty role, identified only by their Slack user ID (or bot ID when no user is present). Slack display names never supply attribution. The bridge still suppresses its own bot posts, edits, deletes, joins, and duplicate message/mention deliveries.
+
+A message containing a file with `filetype: "email"` is classified as email before human/bot and subtype checks. It is delivered only in `email_channel` or an `open_channels` entry, and always remains untrusted, even when an allowlisted person uploaded it. Emails elsewhere are dropped. `email_channel` alone keeps the ordinary sender, mention, and followed-thread rules for human messages; add it to `open_channels` to receive every ordinary message too.
+
+Email events use `com.slack.email`, with `data.kind` and `data.via` set to `email`, `untrusted: true`, `channel`, `ts`, and `thread_ts`. The first email file supplies `email_from` and `email_from_name` from its first `from` sender's `address` and `name`, plus `email_subject`. The body uses the first nonempty string from `plain_text`, `preview_plain_text`, and `preview`. Sender fields are limited to 256 characters each, subject to 512, and body to 4000. `SLACK_REDACT=1` scrubs all these fields before truncation, including the email metadata and body rendered into the linked agent's inbox. Email senders never inherit the uploader's name or role.
+
+Use the normal verified installation (`hyp plugin install slack --json`), and set `plugins[].env.SLACK_ALLOWLIST_FILE` in `node.json` to the file's absolute path. Enable `SLACK_REDACT` in that same env object. No separate source plugin or stream subscription is needed: link a session with `hyp_bridge({ action: "link", plugin: "slack", target: "personal" })` for the configured Slack target. The bot must belong to each channel and receive its message events (`message.channels` / `message.groups`, with `channels:history` / `groups:history` as applicable). Configure Slack's incoming-email integration to deliver into the chosen channel. The bridge uses the file metadata supplied in the event; it does not fetch private file URLs or full mail bodies.
 
 #### Interactive Slack choices
 
