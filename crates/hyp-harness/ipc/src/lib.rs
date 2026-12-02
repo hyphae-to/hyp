@@ -6,6 +6,7 @@ pub mod hints;
 pub mod kv_auth;
 pub mod paths;
 pub mod protocol;
+pub mod session_credential;
 pub mod sock;
 
 use std::ffi::OsString;

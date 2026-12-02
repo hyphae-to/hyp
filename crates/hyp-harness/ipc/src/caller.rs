@@ -35,10 +35,10 @@ pub fn is_valid_session_id(s: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
-/// Validates a per-session socket authentication token (`HYPHAE_SESSION_TOKEN`).
+/// Validates a per-session socket authentication token (loaded from `HYPHAE_SESSION_TOKEN_FILE`).
 ///
 /// Strictly allows ASCII `[A-Za-z0-9._-]` (1..=256 bytes) with zero quotes, whitespace, or
-/// control characters so it is safe both on wire JSON and in shell env files.
+/// control characters for the wire protocol and private credential record.
 pub fn is_valid_session_token(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || bytes.len() > 256 {

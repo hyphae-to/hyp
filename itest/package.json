@@ -10,6 +10,7 @@
   "scripts": {
     "itest:unit": "node --test suites/llm-shim.test.ts",
     "itest:openclaw": "node --test suites/openclaw-lifecycle.test.ts suites/openclaw.test.ts",
+    "itest:session-credential": "node --test suites/session-credential.test.ts",
     "itest:claude": "node --test suites/claude.test.ts",
     "itest:codex": "node --test suites/codex.test.ts",
     "itest:herdr": "node --test suites/herdr-orchestrator.test.ts",
