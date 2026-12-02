@@ -41,54 +41,79 @@ struct McpSocketContext {
     ephemeral_client_id: Option<String>,
     verified_session_id: Option<String>,
     display_session_id: Option<String>,
+    display_probe: Option<tokio::task::JoinHandle<()>>,
     hints: TransportHints,
 }
 
 impl McpSocketContext {
+    async fn clear_display_session(&mut self, daemon: &LocalDaemonInner, conn_id: u64) {
+        if let Some(task) = self.display_probe.take() {
+            task.abort();
+            // Join before removal so a completed probe cannot insert after EOF.
+            let _ = task.await;
+        }
+        unbind_display_session(daemon, conn_id, self.display_session_id.take().as_deref());
+    }
+
     async fn bind_display_session(
         &mut self,
-        daemon: &LocalDaemonInner,
+        daemon: &Arc<LocalDaemonInner>,
         conn_id: u64,
         session_id: &str,
     ) {
-        if self.display_session_id.as_deref() == Some(session_id) {
+        let already_bound = daemon
+            .session_runtime()
+            .get(session_id)
+            .and_then(|runtime| runtime.herdr_display_bindings.as_ref())
+            .is_some_and(|bindings| bindings.contains_key(&conn_id));
+        if self.display_session_id.as_deref() == Some(session_id)
+            && (already_bound
+                || self
+                    .display_probe
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished()))
+        {
             return;
         }
-        unbind_display_session(daemon, conn_id, self.display_session_id.take().as_deref());
+        self.clear_display_session(daemon, conn_id).await;
         if !daemon.config.auto_detect_transports {
             return;
         }
-        let Some(tid) = self.hints.herdr_terminal_id.as_deref() else {
+        let Some(tid) = self.hints.herdr_terminal_id.clone() else {
             return;
         };
         let bin = daemon
             .config
             .herdr_bin
             .as_deref()
-            .unwrap_or(DEFAULT_HERDR_BIN);
-        let HerdrProbeOutcome::LiveAgent(target) = probe_herdr_terminal_detailed(bin, tid).await
-        else {
-            return;
-        };
-        let Some(created_ms) = target.created_ms else {
-            return;
-        };
-        if self
-            .hints
-            .herdr_created_ms
-            .is_some_and(|pin| pin != created_ms)
-        {
-            return;
-        }
-        daemon
-            .session_runtime()
-            .entry(session_id.to_owned())
-            .or_default()
-            .herdr_display_bindings
-            .get_or_insert_default()
-            .insert(conn_id, (target.terminal_id, created_ms));
-        self.display_session_id = Some(session_id.to_owned());
-        daemon.bump_ui_rev();
+            .unwrap_or(DEFAULT_HERDR_BIN)
+            .to_owned();
+        let expected_created_ms = self.hints.herdr_created_ms;
+        let daemon = Arc::clone(daemon);
+        let sid = session_id.to_owned();
+        self.display_session_id = Some(sid.clone());
+        // Metadata discovery must not delay mcp.caps (300 ms) or tool calls.
+        self.display_probe = Some(tokio::spawn(async move {
+            let HerdrProbeOutcome::LiveAgent(target) =
+                probe_herdr_terminal_detailed(&bin, &tid).await
+            else {
+                return;
+            };
+            let Some(created_ms) = target.created_ms else {
+                return;
+            };
+            if expected_created_ms.is_some_and(|pin| pin != created_ms) {
+                return;
+            }
+            daemon
+                .session_runtime()
+                .entry(sid)
+                .or_default()
+                .herdr_display_bindings
+                .get_or_insert_default()
+                .insert(conn_id, (target.terminal_id, created_ms));
+            daemon.bump_ui_rev();
+        }));
     }
 
     fn set_channel_session(
@@ -514,13 +539,9 @@ pub(super) async fn handle_connection<R, W>(
                         {
                             unbind_channel(&daemon, conn_id, sid);
                         }
-                        unbind_display_session(
-                            &daemon,
-                            conn_id,
-                            mcp_ctx
-                                .as_ref()
-                                .and_then(|ctx| ctx.display_session_id.as_deref()),
-                        );
+                        if let Some(ctx) = mcp_ctx.as_mut() {
+                            ctx.clear_display_session(&daemon, conn_id).await;
+                        }
                         let ephemeral_client_id = packet
                             .get("clientId")
                             .and_then(Value::as_str)
@@ -566,6 +587,7 @@ pub(super) async fn handle_connection<R, W>(
                             ephemeral_client_id,
                             verified_session_id: None,
                             display_session_id: None,
+                            display_probe: None,
                             hints,
                         });
                         if let (Some(ctx), Some(sid)) = (mcp_ctx.as_mut(), resumed_session) {
@@ -706,13 +728,9 @@ pub(super) async fn handle_connection<R, W>(
     {
         unbind_channel(&daemon, conn_id, sid);
     }
-    unbind_display_session(
-        &daemon,
-        conn_id,
-        mcp_ctx
-            .as_ref()
-            .and_then(|ctx| ctx.display_session_id.as_deref()),
-    );
+    if let Some(ctx) = mcp_ctx.as_mut() {
+        ctx.clear_display_session(&daemon, conn_id).await;
+    }
     if is_openclaw_service {
         let mut guard = daemon
             .openclaw_service

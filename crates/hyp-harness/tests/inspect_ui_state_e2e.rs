@@ -1260,7 +1260,7 @@ async fn concurrent_herdr_display_bindings_are_pinned_and_connection_owned() {
         )
         .await
         .unwrap();
-        // A same-connection barrier proves the asynchronous probe finished.
+        // Capabilities stay responsive while metadata probes run independently.
         write_ndjson_line_async(&mut w, &json!({"type": "mcp.caps", "id": 99}))
             .await
             .unwrap();
@@ -1311,6 +1311,7 @@ case "$3" in
  t-old) pin=1000; app='"claude-code"';;
  t-new) pin=2000; app='"claude-code"';;
  t-shell) pin=3000; app=null;;
+ t-slow) exec /bin/sleep 2;;
  *) exit 98;;
 esac
 printf '{"address":"%s","created_ms":%s,"state":"live","status":{"app":%s,"state":"idle"}}\n' "$3" "$pin" "$app"
@@ -1376,6 +1377,14 @@ printf '{"address":"%s","created_ms":%s,"state":"live","status":{"app":%s,"state
         );
         drop(conn);
     }
+
+    let slow = tokio::time::timeout(
+        Duration::from_secs(1),
+        connect_display(sock, sid, Some(&token), "t-slow", None),
+    )
+    .await
+    .expect("metadata probes must not block MCP capabilities");
+    drop(slow); // EOF also cancels probes which have not produced a binding.
 
     let both =
         json!([{"terminalId":"t-new","createdMs":2000},{"terminalId":"t-old","createdMs":1000}]);
@@ -1462,8 +1471,18 @@ printf '{"address":"%s","created_ms":%s,"state":"live","status":{"app":%s,"state
         .set_session_handle(other_sid, Some("other"), now_ms())
         .unwrap();
     let other = connect_display(sock, other_sid, Some(&other_token), "t-new", None).await;
-    let snap = snapshot(sock).await;
-    assert!(snap["byHerdrTerminal"].get("t-new").is_none());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let snap = loop {
+        let snap = snapshot(sock).await;
+        if snap["byHerdrTerminal"].get("t-new").is_none() {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "competing identities did not converge"
+        );
+        tokio::task::yield_now().await;
+    };
     for native_sid in [sid, other_sid] {
         let session = snap["sessions"]
             .as_array()
