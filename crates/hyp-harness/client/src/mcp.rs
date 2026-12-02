@@ -117,7 +117,8 @@ pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
                     },
                     "files": {"type": "array", "items": s},
                     "replyTo": s,
-                    "chatId": s
+                    "chatId": s,
+                    "channel": s
                 },
                 "required": ["to"]
             }

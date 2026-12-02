@@ -1199,6 +1199,7 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
   const history = [];
   const events = [];
   const posts = [];
+  const reactions = [];
   const responses = new Map();
   let socket;
   let requestId = 0;
@@ -1221,6 +1222,13 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
       for await (const chunk of req) body.push(chunk);
       updates.push(JSON.parse(Buffer.concat(body).toString()));
       res.end(JSON.stringify(updateErrors.shift() ?? { ok: true }));
+      return;
+    }
+    if (["/reactions.add", "/reactions.remove"].includes(req.url)) {
+      const body = [];
+      for await (const chunk of req) body.push(chunk);
+      reactions.push({ method: req.url, ...JSON.parse(Buffer.concat(body).toString()) });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
     if (req.url === "/chat.postMessage") {
@@ -1276,7 +1284,7 @@ async function startSlackFixture(env, { updateErrors = [], publishErrors = [], r
   await until(() => socket, "Slack Socket Mode fixture connected");
 
   return {
-    events, posts, updates, history, stderr: child.stderr,
+    events, posts, reactions, updates, history, stderr: child.stderr,
     async stop() {
       lines.close();
       child.channel.destroy();
@@ -1894,4 +1902,77 @@ test("Slack refuses startup with a missing or structurally invalid configured al
     assert.equal((await slack.waitExit()).code, 1);
     assert.match(slack.stderr(), /SLACK_ALLOWLIST_FILE/);
   }
+});
+
+
+test("Slack replies and reactions resolve inbound timestamps across channels, fail closed on collisions, and recheck policy", async () => {
+  const policy = slackPolicy({ channels: ["COPEN", "CMAIL"], open_channels: ["COPEN", "CMAIL"] });
+  const slack = await startSlackFixture({ SLACK_ALLOWLIST_FILE: policy.file, SLACK_DEFAULT_CHANNEL: "CMAIL" });
+  slack.deliver(slackEvent("UOWNER", "COPEN", "90.1"), slackEvent("UOWNER", "CMAIL", "90.2"),
+    slackEvent("UOWNER", "DOWNER", "90.3"));
+  await until(() => slack.events.length === 3, "multi-channel inputs");
+  assert.equal(slack.reactions.length, 0, "inbound traffic never reacts automatically");
+  assert.ok((await slack.post({ text: "reply", replyTo: "90.1" })).result);
+  assert.deepEqual(slack.posts.at(-1), { channel: "COPEN", text: "reply", thread_ts: "90.1" });
+  for (const reference of ["90.1", "90.2", "90.3"]) {
+    assert.ok((await slack.post({ reaction: "eyes", replyTo: reference })).result);
+  }
+  assert.deepEqual(slack.reactions.map(({ channel, timestamp }) => [channel, timestamp]),
+    [["COPEN", "90.1"], ["CMAIL", "90.2"], ["DOWNER", "90.3"]]);
+  await slack.post({ reaction: "eyes", remove: true, replyTo: "90.1" });
+  assert.equal(slack.reactions.at(-1).method, "/reactions.remove");
+  await slack.post({ text: "override", chatId: "CMAIL", replyTo: "90.1" });
+  assert.equal(slack.posts.at(-1).channel, "CMAIL");
+  await slack.post({ text: "override", channel: "COPEN", chatId: "CMAIL", replyTo: "90.2" });
+  assert.equal(slack.posts.at(-1).channel, "COPEN");
+  // Unknown references retain the configured default behavior.
+  await slack.post({ text: "miss", replyTo: "999.1" });
+  assert.equal(slack.posts.at(-1).channel, "CMAIL");
+  slack.deliver(slackEvent("UOWNER", "COPEN", "91.1"), slackEvent("UOWNER", "CMAIL", "91.1"));
+  await until(() => slack.events.length === 5, "timestamp collision");
+  const before = [slack.posts.length, slack.reactions.length];
+  for (const params of [{ text: "ambiguous" }, { reaction: "eyes" }]) {
+    assert.match((await slack.post({ ...params, replyTo: "91.1" })).error.message, /Ambiguous/);
+  }
+  assert.deepEqual([slack.posts.length, slack.reactions.length], before);
+  assert.ok((await slack.post({ text: "disambiguated", chatId: "COPEN", replyTo: "91.1" })).result);
+  writeFileSync(policy.file, JSON.stringify({ owner: { id: "UOWNER", name: "Fixture owner" }, allowed: [],
+    channels: ["CMAIL"], open_channels: ["CMAIL"] }));
+  assert.match((await slack.post({ reaction: "eyes", replyTo: "90.1" })).error.message, /not an allowed/);
+  assert.equal(slack.reactions.length, before[1]);
+});
+
+test("Slack unknown reply timestamps preserve single-channel inference and multi-channel refusal", async () => {
+  const slack = await startSlackFixture({ SLACK_ALLOWED_USERS: "UALICE" });
+  slack.deliver(slackEvent("UALICE", "DONE", "92.1"));
+  await until(() => slack.events.length === 1, "single DM");
+  assert.ok((await slack.post({ text: "single", replyTo: "999.1" })).result);
+  assert.equal(slack.posts.at(-1).channel, "DONE");
+  slack.deliver(slackEvent("UALICE", "DTWO", "92.2"));
+  await until(() => slack.events.length === 2, "second DM");
+  assert.match((await slack.post({ text: "unknown", replyTo: "999.1" })).error.message, /Multiple Slack channels/);
+  assert.match((await slack.post({ reaction: "eyes", replyTo: "999.1" })).error.message, /Multiple Slack channels/);
+});
+
+test("Slack file descriptors and sender names are bounded after redaction", async () => {
+  const secret = `ghp_${"0".repeat(36)}`;
+  const policy = slackPolicy();
+  writeFileSync(policy.file, JSON.stringify({ ...policy.config,
+    owner: { id: "UOWNER", name: "N".repeat(249) + " " + secret + "tail" } }));
+  const slack = await startSlackFixture({ SLACK_ALLOWLIST_FILE: policy.file, SLACK_REDACT: "1" });
+  slack.deliver({ ...slackEvent("UOWNER", "DOWNER", "93.1"), subtype: "file_share",
+    files: Array.from({ length: 20 }, () => ({ id: "I".repeat(121) + " " + secret,
+      name: "N".repeat(249) + " " + secret, mimetype: "M".repeat(249) + " " + secret, size: 2,
+      url_private: "PRIVATE_URL" })) });
+  await until(() => slack.events.length === 1, "bounded redacted descriptors");
+  const data = slack.events[0].data;
+  assert.equal(data.from_name.length, 256);
+  assert.equal(data.files.length, 10);
+  for (const file of data.files) {
+    assert.equal(file.id.length, 128);
+    assert.equal(file.name.length, 256);
+    assert.equal(file.mimetype.length, 256);
+  }
+  assert.equal(data.secret_removed, true);
+  assert.doesNotMatch(JSON.stringify(data), /ghp_|000000|PRIVATE_URL/);
 });

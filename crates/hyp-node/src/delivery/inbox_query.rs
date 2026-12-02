@@ -179,6 +179,9 @@ pub struct InboxItemView {
     pub trust_tier: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untrusted: bool,
+    /// Bounded provider metadata; never grants human verification or authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<Value>,
 }
 
 /// Paginated response returned by [`query_inbox`].
@@ -564,10 +567,17 @@ fn query_inbox_inner(
                 read_human_verified_meta(db, &entry.receipt);
             let (trust_tier, untrusted) =
                 classify_item_provenance(db, local_node_id, &entry, human_verified);
-            let (text, preview) = if query.summary_only {
-                (None, Some(make_preview(&entry.text)))
+            let (body, bridge) = if entry.kind == MailboxKind::Plugin {
+                super::bridge_metadata::decode_bridge_body(&entry.text)
+                    .map(|(text, metadata)| (text, Some(metadata)))
+                    .unwrap_or((entry.text, None))
             } else {
-                (Some(entry.text), None)
+                (entry.text, None)
+            };
+            let (text, preview) = if query.summary_only {
+                (None, Some(make_preview(&body)))
+            } else {
+                (Some(body), None)
             };
             InboxItemView {
                 receipt: entry.receipt,
@@ -586,6 +596,7 @@ fn query_inbox_inner(
                 verified_human_kid,
                 trust_tier: Some(trust_tier),
                 untrusted,
+                bridge,
             }
         })
         .collect();

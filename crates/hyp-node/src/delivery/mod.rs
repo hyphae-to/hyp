@@ -3,6 +3,7 @@
 //! token-budget-aware hybrid batch packing, and filtered paginated inbox queries
 //! (`docs/architecture-v2.md` §2.5).
 
+pub mod bridge_metadata;
 pub mod burst;
 pub mod inbox_query;
 pub use hyp_delivery_digest::packer;

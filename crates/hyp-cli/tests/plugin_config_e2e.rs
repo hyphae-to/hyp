@@ -377,6 +377,11 @@ server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ port: server.ad
                 .text
                 .clone()
         };
+        let body = |needle: &str| {
+            hyp_node::delivery::bridge_metadata::decode_bridge_body(&body(needle))
+                .unwrap()
+                .0
+        };
         assert_eq!(
             body("unknown message"),
             "[untrusted:true] UUNKNOWN (#80.1): unknown message"
@@ -400,6 +405,26 @@ server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ port: server.ad
         );
         daemon.shutdown();
         mock_server.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slack_structured_inbox_and_reply_routing_through_compiled_mcp() {
+        let Some(node_bin) = find_binary("node") else {
+            return;
+        };
+        let output = Command::new(node_bin)
+            .args(["--test", "itest/suites/slack-inbox-reply.test.ts"])
+            .current_dir(repo_root())
+            .env("HYP_BIN", hyp_bin())
+            .output()
+            .expect("run synthetic Slack compiled MCP test");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
