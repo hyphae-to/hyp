@@ -14,9 +14,9 @@ use crate::ui::{
 use clap::Args;
 use hyp_harness_client::wait::{infer_herdr_terminal_from_env, infer_session_id_from_env};
 use hyp_harness_ipc::sock::{
-    MAX_SOCKET_LINE_BYTES, connect_daemon_async, daemon_rpc_sync, default_socket_path,
-    read_bounded_line_async, write_ndjson_line_async,
+    connect_daemon_async, daemon_rpc_sync, default_socket_path, write_ndjson_line_async,
 };
+use hyp_harness_ipc::summary::{read_summary_async, summary_request};
 use serde_json::{Map, Value, json};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write as _};
@@ -689,7 +689,7 @@ fn run_inspect_watch_mode(
         }
     };
 
-    let packet = target.build_rpc_packet(true);
+    let packet = summary_request(&target.build_rpc_packet(true));
     let is_all = target.all;
 
     rt.block_on(async move {
@@ -714,7 +714,7 @@ fn run_inspect_watch_mode(
                 _ = tokio::signal::ctrl_c() => {
                     return Ok(ExitCode::from(EXIT_OK));
                 }
-                res = read_bounded_line_async(&mut reader, MAX_SOCKET_LINE_BYTES) => {
+                res = read_summary_async(&mut reader) => {
                     match res {
                         Ok(Some(line)) => Some(line),
                         Ok(None) => {
@@ -797,8 +797,17 @@ fn inspect(args: &InspectArgs) -> Result<ExitCode, CliError> {
                 socket_path.display()
             )
         });
-        return Err(CliError::error("DAEMON_UNAVAILABLE", err_msg)
-            .with_fix("Run `hyp daemon` or `hyp service start`".to_string()));
+        let code = res.code.as_deref().unwrap_or("daemon_error");
+        let cli_code = match code {
+            "connect_failed" => "DAEMON_UNAVAILABLE".to_string(),
+            _ => code.to_ascii_uppercase(),
+        };
+        let fix = match code {
+            "connect_failed" => "Run `hyp daemon` or `hyp service start`",
+            "response_too_large" => "Use `hyp inspect --session <id>` or upgrade the daemon/client",
+            _ => "Check the daemon logs and retry `hyp inspect`",
+        };
+        return Err(CliError::error(cli_code, err_msg).with_fix(fix.to_string()));
     }
 
     let mut payload = Value::Object(res.result.unwrap_or_default());

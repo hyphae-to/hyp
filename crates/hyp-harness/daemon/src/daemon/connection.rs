@@ -350,7 +350,16 @@ pub(super) async fn handle_connection<R, W>(
                     _ => None,
                 };
                 if let Some(response) = response {
-                    let _ = write_ndjson_line_async(&mut write_half, &response).await;
+                    if matches!(pkt_type, "session.summary" | "sessions.summary") {
+                        let _ = hyp_harness_ipc::summary::write_summary_async(
+                            &mut write_half,
+                            &response,
+                            packet.get("responseChunks").and_then(Value::as_bool) == Some(true),
+                        )
+                        .await;
+                    } else {
+                        let _ = write_ndjson_line_async(&mut write_half, &response).await;
+                    }
                     break;
                 }
 

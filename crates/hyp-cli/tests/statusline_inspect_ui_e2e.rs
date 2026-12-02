@@ -1366,3 +1366,216 @@ async fn inspect_watch_pushes_kv_metadata_and_expiry_without_sessions() {
     daemon.stop().await;
     node.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_oversized_summary_works_for_inspect_ui_and_watch_on_unix_and_tcp() {
+    use hyp_harness::sock::{connect_daemon_async, daemon_rpc_async};
+    use hyp_harness_ipc::summary::read_summary_async;
+    use serde_json::Value;
+
+    for tcp in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let node = make_test_node("alice@macbook", &dir);
+        let sid = "claude:oversized";
+        node.register_session(sid, r#"{"kind":"claude"}"#).unwrap();
+        // Real persisted subscriptions make one session exceed the wire limit. This
+        // exercises full details, escaping and UTF-8 rather than a padded mock reply.
+        let filter_value = "界\"\\".repeat(512);
+        for i in 0..200 {
+            node.subscribe_local_or_remote(SubscribeRequest {
+                id: Some(format!("large-{i:03}")),
+                subscriber_session: sid.into(),
+                qualified_topic: "local.github".into(),
+                filters: vec![ProtoFilter::Exact(BTreeMap::from([(
+                    "subject".into(),
+                    filter_value.clone(),
+                )]))],
+                coalesce_seconds: 0,
+                mode: DeliveryMode::Full,
+            })
+            .await
+            .unwrap();
+        }
+        let daemon = if tcp {
+            LocalDaemon::start_tcp(
+                Arc::clone(&node),
+                None,
+                LocalDaemonConfig::default(),
+                dir.path().join("connector.addr"),
+            )
+            .await
+            .unwrap()
+        } else {
+            LocalDaemon::start(Arc::clone(&node), None, LocalDaemonConfig::default())
+                .await
+                .unwrap()
+        };
+        let sock = daemon.socket_path();
+        let sock_str = sock.to_str().unwrap();
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(daemon.ui_state_path()).unwrap()).unwrap();
+        assert!(serde_json::to_vec(&disk["sessions"]).unwrap().len() > MAX_SOCKET_LINE_BYTES);
+        assert_eq!(
+            disk["sessions"][0]["details"]["subscriptions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            200
+        );
+
+        for packet in [
+            json!({"type":"sessions.summary"}),
+            json!({"type":"session.summary","sessionId":sid}),
+        ] {
+            let res = daemon_rpc_async(sock, &packet, Duration::from_secs(5)).await;
+            assert!(res.ok, "{res:?}");
+            let result = Value::Object(res.result.unwrap());
+            let session = if packet["type"] == "sessions.summary" {
+                &result["sessions"][0]
+            } else {
+                &result["session"]
+            };
+            assert_eq!(session, &disk["sessions"][0]);
+        }
+        for args in [
+            vec!["inspect", "--all", "--json", "--socket", sock_str],
+            vec!["inspect", "--session", sid, "--json", "--socket", sock_str],
+        ] {
+            let out = run_hyp_with_stdin(dir.path(), &args, b"", &[]).await;
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let payload = parse_json_stdout(&out);
+            let session = if payload["data"]["sessions"].is_array() {
+                &payload["data"]["sessions"][0]
+            } else {
+                &payload["data"]["session"]
+            };
+            assert_eq!(session, &disk["sessions"][0]);
+        }
+        // The non-TTY UI uses inspect; the TTY UI uses the same summary decoder.
+        let ui = run_hyp_with_stdin(dir.path(), &["ui", "--socket", sock_str], b"", &[]).await;
+        assert_eq!(ui.status.code(), Some(0));
+        let statusline = run_hyp_with_stdin(
+            dir.path(),
+            &[
+                "statusline",
+                "--session",
+                sid,
+                "--json",
+                "--socket",
+                sock_str,
+            ],
+            b"",
+            &[],
+        )
+        .await;
+        assert_eq!(statusline.status.code(), Some(0));
+
+        let mut watch_cmd = isolated_cmd(dir.path());
+        watch_cmd.args([
+            "inspect", "--all", "--watch", "--json", "--socket", sock_str,
+        ]);
+        let watch = ManagedProcess::spawn("oversized inspect watch", &mut watch_cmd);
+        let initial = watch.read_json_line(Duration::from_secs(5));
+        assert_eq!(initial["sessions"], disk["sessions"]);
+        assert!(
+            daemon_rpc_async(
+                sock,
+                &json!({"type":"session.focus","sessionId":sid,"enabled":true}),
+                Duration::from_secs(2)
+            )
+            .await
+            .ok
+        );
+        let update = watch.read_json_line(Duration::from_secs(5));
+        assert_eq!(update["sessions"][0]["focusMode"], true);
+        drop(watch);
+
+        // An old client has not advertised chunk support: it still gets one
+        // readable, actionable response for both RPC and watch.
+        for packet in [
+            json!({"type":"sessions.summary"}),
+            json!({"type":"inspect.watch"}),
+        ] {
+            let (r, mut w) = connect_daemon_async(sock).await.unwrap();
+            write_ndjson_line_async(&mut w, &packet).await.unwrap();
+            let raw =
+                read_bounded_line_async(&mut tokio::io::BufReader::new(r), MAX_SOCKET_LINE_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let error: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(error["code"], "response_too_large");
+        }
+        // New raw watchers and the TUI can decode the same large snapshot.
+        let (r, mut w) = connect_daemon_async(sock).await.unwrap();
+        write_ndjson_line_async(
+            &mut w,
+            &json!({"type":"inspect.watch","responseChunks":true}),
+        )
+        .await
+        .unwrap();
+        let raw = read_summary_async(&mut tokio::io::BufReader::new(r))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap()["sessions"][0]["focusMode"],
+            true
+        );
+        drop(w);
+        daemon.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspect_reports_response_failures_without_claiming_daemon_is_unavailable() {
+    use tokio::io::AsyncWriteExt;
+    for (wire, code) in [
+        (
+            "{\"ok\":false,\"code\":\"response_too_large\",\"error\":\"select a session\"}\n"
+                .to_owned(),
+            "RESPONSE_TOO_LARGE",
+        ),
+        (
+            "{\"ok\":false,\"code\":\"invalid_session\",\"error\":\"invalid selector\"}\n"
+                .to_owned(),
+            "INVALID_SESSION",
+        ),
+        ("invalid JSON\n".to_owned(), "INVALID_RESPONSE"),
+        (String::new(), "EMPTY_RESPONSE"),
+        (
+            format!("{}\n", "x".repeat(MAX_SOCKET_LINE_BYTES + 1)),
+            "RESPONSE_TOO_LARGE",
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = format!("tcp://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Legacy servers ignore the new capability field and send one line.
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let _ = read_bounded_line_async(&mut reader, MAX_SOCKET_LINE_BYTES)
+                .await
+                .unwrap();
+            let _ = stream.write_all(wire.as_bytes()).await;
+        });
+        let out = run_hyp_with_stdin(
+            dir.path(),
+            &["inspect", "--all", "--json", "--socket", &socket],
+            b"",
+            &[],
+        )
+        .await;
+        server.await.unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let payload = parse_json_stdout(&out);
+        assert_eq!(payload["error"]["code"], code, "{payload}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Run `hyp daemon`"));
+    }
+}
