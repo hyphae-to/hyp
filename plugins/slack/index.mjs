@@ -256,15 +256,24 @@ const mesh = new MeshPluginClient({
       typeof params.threadTs === "string" && params.threadTs.trim() ? params.threadTs.trim() : undefined;
     let channel = pickNonEmpty(params.channel, params.chatId, params.to);
     const reference = replyTo || explicitThreadTs;
+    const eligibleChannels = () => {
+      const candidates = new Set([...seenAllowedChannels, ...admittedDms.keys(),
+        ...(allowlist?.channels ?? []), ...(defaultChannel ? [defaultChannel] : [])]);
+      return [...candidates].filter((candidate) => canPostTo(candidate, allowlist));
+    };
     if (!channel && reference) {
       const resolved = inboundChannelsByTs.get(reference);
       if (resolved === null) throw new Error("Ambiguous Slack timestamp; specify an explicit channel or chatId");
       if (resolved) channel = resolved;
+      else {
+        const eligible = eligibleChannels();
+        if (eligible.length !== 1) throw new Error("Unknown Slack timestamp; specify an explicit channel or chatId");
+        [channel] = eligible;
+      }
     }
     channel ||= defaultChannel;
     if (!channel) {
-      const candidates = new Set([...seenAllowedChannels, ...admittedDms.keys(), ...(allowlist?.channels ?? [])]);
-      const eligible = [...candidates].filter((candidate) => canPostTo(candidate, allowlist));
+      const eligible = eligibleChannels();
       if (eligible.length > 1) {
         throw new Error(
           "Multiple Slack channels have been seen/configured; specify an explicit channel or set SLACK_DEFAULT_CHANNEL / SLACK_CHANNEL_ID",
