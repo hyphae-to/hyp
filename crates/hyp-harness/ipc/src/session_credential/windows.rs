@@ -13,6 +13,77 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::*;
 
+// windows-sys does not expose these FILE_RENAME_INFO.Flags values.
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+
+fn retry_sharing<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    // At most 95 ms of waiting. Persistent access failures still fail closed.
+    for attempt in 0..20 {
+        match operation() {
+            Err(error)
+                if attempt < 19
+                    && matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+fn rename_posix(file: &File, destination: &Path) -> io::Result<()> {
+    let mut name = wide(destination.as_os_str())?;
+    name.pop(); // FileNameLength counts bytes, without a terminating NUL.
+    let name_bytes = std::mem::size_of_val(name.as_slice());
+    let size = (std::mem::offset_of!(FILE_RENAME_INFO, FileName) + name_bytes)
+        .max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let size = u32::try_from(size).map_err(|_| denied())?;
+    // FILE_RENAME_INFO has a variable-length UTF-16 tail and requires pointer
+    // alignment. Keep its header and complete filename in one aligned allocation.
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).Anonymous.Flags =
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        (*info).FileNameLength = name_bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            name.len(),
+        );
+        if SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), size)
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn rename_legacy(source: &Path, destination: &Path) -> io::Result<()> {
+    let source = wide(source.as_os_str())?;
+    let destination = wide(destination.as_os_str())?;
+    retry_sharing(|| {
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
+}
+
 pub struct Directory {
     _handle: File,
     path: PathBuf,
@@ -196,7 +267,7 @@ fn open(path: &Path, directory: bool, create: bool) -> io::Result<File> {
         CreateFileW(
             path.as_ptr(),
             if create {
-                GENERIC_WRITE | READ_CONTROL
+                GENERIC_WRITE | READ_CONTROL | DELETE
             } else {
                 GENERIC_READ | READ_CONTROL
             },
@@ -247,7 +318,10 @@ impl Directory {
     }
     pub fn read(&self, name: &OsStr, private: bool) -> io::Result<File> {
         component(name)?;
-        checked(open(&self.path.join(name), false, false)?, false, private)
+        // Legacy replacement can briefly leave a delete-pending destination.
+        // Retry only opening it; all reparse/link/ACL checks remain mandatory.
+        let file = retry_sharing(|| open(&self.path.join(name), false, false))?;
+        checked(file, false, private)
     }
     pub fn replace(&self, name: &OsStr, contents: &[u8]) -> io::Result<()> {
         component(name)?;
@@ -261,22 +335,60 @@ impl Directory {
         let result = (|| {
             file.write_all(contents)?;
             file.sync_all()?;
+            let renamed = rename_posix(&file, &self.path.join(name));
             drop(file);
-            if unsafe {
-                MoveFileExW(
-                    wide(temp.as_os_str())?.as_ptr(),
-                    wide(self.path.join(name).as_os_str())?.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
+            match renamed {
+                // Older Windows/filesystems may not implement FileRenameInfoEx
+                // or its POSIX flags. Do not mask other failures with a fallback.
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(
+                            ERROR_INVALID_FUNCTION
+                                | ERROR_NOT_SUPPORTED
+                                | ERROR_INVALID_PARAMETER
+                                | ERROR_CALL_NOT_IMPLEMENTED
+                        )
+                    ) =>
+                {
+                    rename_legacy(&temp, &self.path.join(name))
+                }
+                result => result,
             }
-            Ok(())
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(temp);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn replacement_preserves_open_reader_and_publishes_complete_private_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = Directory::open(tmp.path(), false).unwrap();
+        let directory = parent.private_child(OsStr::new("credentials")).unwrap();
+        let name = OsStr::new("credential.json");
+        directory.replace(name, b"old complete record\n").unwrap();
+        let mut old = directory.read(name, true).unwrap();
+
+        directory.replace(name, b"new complete record\n").unwrap();
+
+        let mut contents = String::new();
+        old.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "old complete record\n");
+        contents.clear();
+        directory
+            .read(name, true)
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "new complete record\n");
+        assert_eq!(std::fs::read_dir(&directory.path).unwrap().count(), 1);
     }
 }
