@@ -464,6 +464,7 @@ async fn p1_6_outbound_sse_enforces_counter_grant_scopes_fail_closed() {
         id: uuid_v4(),
         from_node: "alice@macbook".to_string(),
         to_node: "bob@laptop".to_string(),
+        to_handle: None,
         transfer_type: "transfer.stream.v2".to_string(),
         header_json: "{}".to_string(),
         sha256: "00".repeat(32),

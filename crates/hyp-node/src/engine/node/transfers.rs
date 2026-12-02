@@ -12,7 +12,7 @@ use hyp_crypto::transfer::{
     decrypt_stream_v2, default_stage1_attachment_guard, encrypt_stream_v2, pack_tar_gz,
     unpack_tar_gz,
 };
-use hyp_proto::address::NodeId;
+use hyp_proto::address::{Handle, NodeId};
 use hyp_proto::cloudevent::{CloudEvent as ProtoCloudEvent, TYPE_TRANSFER_V1};
 use hyp_proto::manifest::CapabilityToken;
 use hyp_proto::problem::ProblemDetails;
@@ -56,6 +56,9 @@ impl UnifiedNode {
         via_hub: Option<&str>,
     ) -> Result<TransferSendResult, NodeError> {
         let _ = NodeId::new(target_node)?;
+        if let Some(handle) = to_handle {
+            let _ = Handle::new(handle)?;
+        }
         let explicit_hub = match via_hub {
             Some(h) => Some(NodeId::new(h)?),
             None => None,
@@ -66,18 +69,22 @@ impl UnifiedNode {
 
         let route_peer = if let Some(ref link) = outbound_link {
             let pid = link.peer_id().to_string();
-            if !self.peer_supports_cap(&pid, &CapabilityToken::TransferStreamV2, Some(link)) {
-                return Err(NodeError::CapabilityUnsupported(Box::new(
-                    ProblemDetails::capability_unsupported(
-                        &CapabilityToken::TransferStreamV2,
-                        &pid,
-                        &self.config.hyphae_version,
-                        "unknown",
-                        Some("2.0.0"),
-                        true,
-                        None,
-                    ),
-                )));
+            let required_caps = std::iter::once((CapabilityToken::TransferStreamV2, Some("2.0.0")))
+                .chain(to_handle.map(|_| (CapabilityToken::TransferHandleV1, None)));
+            for (cap, minimum_version) in required_caps {
+                if !self.peer_supports_cap(&pid, &cap, Some(link)) {
+                    return Err(NodeError::CapabilityUnsupported(Box::new(
+                        ProblemDetails::capability_unsupported(
+                            &cap,
+                            &pid,
+                            &self.config.hyphae_version,
+                            "unknown",
+                            minimum_version,
+                            true,
+                            None,
+                        ),
+                    )));
+                }
             }
             pid
         } else {
@@ -172,16 +179,12 @@ impl UnifiedNode {
             let expires_at_ms = now + DEFAULT_TRANSFER_TTL_MS;
             {
                 let db = self.db();
-                if let Some(h) = to_handle {
-                    let _ = db
-                        .local()
-                        .set_metadata(&format!("transfer_handle:{transfer_id}"), h);
-                }
                 db.transfers().submit(
                     &TransferSubmit {
                         id: transfer_id.clone(),
                         from_node: self.config.node_id.to_string(),
                         to_node: target_node.to_string(),
+                        to_handle: to_handle.map(str::to_owned),
                         transfer_type: "transfer.stream.v2".to_string(),
                         header_json,
                         expected_sha256: Some(sha),
@@ -237,17 +240,15 @@ impl UnifiedNode {
         let expires_at = parse_rfc3339_millis(&parsed.expires_at)?;
         let now = now_ms();
 
-        // Store optional `to_handle` hint alongside header in metadata so recipient delivers to that handle.
+        // Persist the recipient atomically with the blob so conflicting retries cannot retarget it.
         let submit_res = {
             let db = self.db();
-            if let Some(h) = to_handle {
-                let _ = db.local().set_metadata(&format!("transfer_handle:{id}"), h);
-            }
             db.transfers().submit(
                 &TransferSubmit {
                     id: id.to_string(),
                     from_node: caller.peer_id.clone(),
                     to_node: to_node.to_string(),
+                    to_handle: to_handle.map(str::to_owned),
                     transfer_type: transfer_type.to_string(),
                     header_json: header_json.to_string(),
                     expected_sha256,
@@ -297,6 +298,15 @@ impl UnifiedNode {
         link: &Arc<PeerLink>,
         transfer: TransferRecord,
     ) -> Result<(), NodeError> {
+        if transfer.to_node != self.config.node_id.as_str() {
+            return Err(NodeError::BadRequest(format!(
+                "transfer addressed to '{}', expected '{}'",
+                transfer.to_node, self.config.node_id
+            )));
+        }
+        if let Some(handle) = &transfer.to_handle {
+            let _ = Handle::new(handle)?;
+        }
         // P1-6: Verify active peer status & files scope BEFORE downloading the encrypted blob!
         if origin_node != self.config.node_id.as_str() {
             if let Err(err) = self.authorize_peer_action(
@@ -491,10 +501,7 @@ impl UnifiedNode {
         let (target_handle, target_session_id) = {
             let db = self.db();
             let now = now_ms();
-            let hint = db
-                .local()
-                .get_metadata(&format!("transfer_handle:{}", transfer.id))?;
-            let handle = match hint {
+            let handle = match transfer.to_handle.clone() {
                 Some(h) => h,
                 None => db
                     .messages()

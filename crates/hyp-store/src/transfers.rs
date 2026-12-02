@@ -65,6 +65,9 @@ pub struct TransferSubmit {
     pub id: String,
     pub from_node: String,
     pub to_node: String,
+    /// Addressed local handle. `None` retains node-addressed transfer semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_handle: Option<String>,
     pub transfer_type: String,
     pub header_json: String,
     /// Optional expected lowercase hex SHA-256 digest of the blob; verified fail-closed if set.
@@ -78,6 +81,9 @@ pub struct TransferRecord {
     pub id: String,
     pub from_node: String,
     pub to_node: String,
+    /// Addressed local handle. `None` retains node-addressed transfer semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_handle: Option<String>,
     pub transfer_type: String,
     pub header_json: String,
     pub sha256: String,
@@ -230,6 +236,15 @@ impl<'a> TransferStore<'a> {
                 input.to_node
             )));
         }
+        if input
+            .to_handle
+            .as_deref()
+            .is_some_and(|h| !hyp_proto::address::is_valid_handle(h))
+        {
+            return Err(StoreError::InvalidInput(
+                "invalid transfer recipient handle".into(),
+            ));
+        }
         if input.transfer_type.is_empty() {
             return Err(StoreError::InvalidInput(
                 "transfer_type must be non-empty".to_string(),
@@ -260,17 +275,25 @@ impl<'a> TransferStore<'a> {
         };
 
         // 1. Idempotency / conflict check inside BEGIN IMMEDIATE.
-        let existing: Option<(String, String, i64)> = tx
+        let existing = tx
             .conn()
             .query_row(
-                "SELECT header_json, sha256, size FROM transfers WHERE id = ?1",
+                "SELECT * FROM transfers WHERE id = ?1",
                 params![&input.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                decode_transfer_row,
             )
-            .optional()?;
-        if let Some((prev_header, prev_sha, prev_size)) = existing {
+            .optional()?
+            .transpose()?;
+        if let Some(previous) = existing {
             let _ = fs::remove_file(part_path);
-            if prev_header == input.header_json && prev_sha == sha256 && prev_size as u64 == size {
+            if previous.header_json == input.header_json
+                && previous.sha256 == sha256
+                && previous.size == size
+                && previous.from_node == input.from_node
+                && previous.to_node == input.to_node
+                && previous.to_handle == input.to_handle
+                && previous.transfer_type == input.transfer_type
+            {
                 tx.commit()?;
                 return Ok(TransferSubmitResult {
                     id: input.id.clone(),
@@ -328,8 +351,8 @@ impl<'a> TransferStore<'a> {
 
         if let Err(err) = tx.conn().execute(
             "INSERT INTO transfers
-             (id, from_node, to_node, transfer_type, header_json, sha256, size, sent_at, expires_at, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending')",
+             (id, from_node, to_node, transfer_type, header_json, sha256, size, sent_at, expires_at, state, to_handle)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
             params![
                 &input.id,
                 &input.from_node,
@@ -339,7 +362,8 @@ impl<'a> TransferStore<'a> {
                 sha256,
                 size as i64,
                 now_ms,
-                input.expires_at
+                input.expires_at,
+                &input.to_handle
             ],
         ) {
             let _ = fs::remove_file(&final_path);
@@ -398,11 +422,12 @@ impl<'a> TransferStore<'a> {
         )
     }
 
-    /// Returns the oldest due pending transfer for `recipient_node`, unless any pending transfer
-    /// for that recipient is currently in flight, or the head transfer is held/expired.
+    /// Returns the oldest due pending transfer the recipient can route. Waits if a transfer
+    /// eligible for this recipient is in flight, or if the first eligible transfer is held/expired.
     pub fn due_transfer<F>(
         &self,
         recipient_node: &str,
+        accepts_transfer_handles: bool,
         in_flight: F,
         now_ms: i64,
     ) -> StoreResult<Option<TransferRecord>>
@@ -413,8 +438,9 @@ impl<'a> TransferStore<'a> {
             self.db.conn(),
             "SELECT * FROM transfers
              WHERE to_node = ?1 AND state = 'pending'
+               AND (?2 OR to_handle IS NULL)
              ORDER BY sent_at ASC, id ASC",
-            params![recipient_node],
+            params![recipient_node, accepts_transfer_handles],
             decode_transfer_row,
         )?
         .into_iter()
@@ -626,6 +652,7 @@ fn decode_transfer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<
     let id: String = row.get("id")?;
     let from_node: String = row.get("from_node")?;
     let to_node: String = row.get("to_node")?;
+    let to_handle: Option<String> = row.get("to_handle")?;
     let transfer_type: String = row.get("transfer_type")?;
     let header_json: String = row.get("header_json")?;
     let sha256: String = row.get("sha256")?;
@@ -642,6 +669,7 @@ fn decode_transfer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<
             id,
             from_node,
             to_node,
+            to_handle,
             transfer_type,
             header_json,
             sha256,

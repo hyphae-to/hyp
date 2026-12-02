@@ -644,6 +644,7 @@ impl NodeConfig {
             CapabilityToken::ChannelE2eeV1,
             CapabilityToken::TransferV1,
             CapabilityToken::TransferStreamV2,
+            CapabilityToken::TransferHandleV1,
             CapabilityToken::EventsV1,
             CapabilityToken::SubPushdownV1,
             CapabilityToken::EventsE2eeV1,

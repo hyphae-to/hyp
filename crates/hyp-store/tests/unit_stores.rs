@@ -638,6 +638,98 @@ fn messages_channels_preserve_e2ee_ciphertext_without_prefix_mutation() {
 }
 
 #[test]
+fn transfer_recipient_binding_survives_restart_and_conflicting_retries() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("node.sqlite");
+    let t0 = 1_700_000_000_000;
+    let input = TransferSubmit {
+        id: "addressed".into(),
+        from_node: "alice@mac".into(),
+        to_node: "bob@lap".into(),
+        to_handle: Some("recipient".into()),
+        transfer_type: "files".into(),
+        header_json: "{}".into(),
+        expected_sha256: None,
+        expires_at: t0 + 60_000,
+    };
+    {
+        let db = NodeDb::open(&path).unwrap();
+        db.transfers().submit(&input, b"synthetic", t0).unwrap();
+    }
+    let db = NodeDb::open(&path).unwrap();
+    let original = db.transfers().get(&input.id).unwrap().unwrap();
+    assert_eq!(original.to_handle.as_deref(), Some("recipient"));
+    assert!(
+        db.transfers()
+            .submit(&input, b"synthetic", t0 + 1)
+            .unwrap()
+            .deduplicated
+    );
+
+    for changed in [
+        TransferSubmit {
+            to_handle: Some("bystander".into()),
+            ..input.clone()
+        },
+        TransferSubmit {
+            to_handle: None,
+            ..input.clone()
+        },
+        TransferSubmit {
+            to_node: "carol@box".into(),
+            ..input.clone()
+        },
+        TransferSubmit {
+            from_node: "mallory@box".into(),
+            ..input.clone()
+        },
+    ] {
+        assert!(matches!(
+            db.transfers().submit(&changed, b"synthetic", t0 + 2),
+            Err(StoreError::IdConflict(_))
+        ));
+        assert_eq!(db.transfers().get(&input.id).unwrap().unwrap(), original);
+        assert_eq!(
+            db.transfers()
+                .read_blob("bob@lap", &input.id)
+                .unwrap()
+                .unwrap(),
+            b"synthetic"
+        );
+    }
+
+    let node_addressed = TransferSubmit {
+        id: "node-addressed".into(),
+        to_handle: None,
+        ..input.clone()
+    };
+    db.transfers()
+        .submit(&node_addressed, b"synthetic", t0)
+        .unwrap();
+    assert_eq!(
+        db.transfers()
+            .get(&node_addressed.id)
+            .unwrap()
+            .unwrap()
+            .to_handle,
+        None
+    );
+
+    for invalid in ["", "../recipient", "recipient/extra"] {
+        let invalid = TransferSubmit {
+            id: "invalid-handle".into(),
+            to_handle: Some(invalid.into()),
+            ..input.clone()
+        };
+        assert!(matches!(
+            db.transfers().submit(&invalid, b"synthetic", t0),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(db.transfers().get(&invalid.id).unwrap().is_none());
+    }
+}
+
+#[test]
 fn transfers_atomic_blobs_quotas_expiry_and_orphan_sweep() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("node.sqlite");
@@ -661,6 +753,7 @@ fn transfers_atomic_blobs_quotas_expiry_and_orphan_sweep() {
             id: "../escape".to_string(),
             from_node: "alice@mac".to_string(),
             to_node: "bob@lap".to_string(),
+            to_handle: None,
             transfer_type: "files".to_string(),
             header_json: "{}".to_string(),
             expected_sha256: None,
@@ -677,6 +770,7 @@ fn transfers_atomic_blobs_quotas_expiry_and_orphan_sweep() {
             id: "tx-bad-sha".to_string(),
             from_node: "alice@mac".to_string(),
             to_node: "bob@lap".to_string(),
+            to_handle: None,
             transfer_type: "files".to_string(),
             header_json: "{}".to_string(),
             expected_sha256: Some("0000".to_string()),
@@ -697,6 +791,7 @@ fn transfers_atomic_blobs_quotas_expiry_and_orphan_sweep() {
                 id: "tx-1".to_string(),
                 from_node: "alice@mac".to_string(),
                 to_node: "bob@lap".to_string(),
+                to_handle: None,
                 transfer_type: "files".to_string(),
                 header_json: r#"{"id":"tx-1"}"#.to_string(),
                 expected_sha256: Some(sha256_hex(&blob1)),
@@ -732,6 +827,7 @@ fn transfers_atomic_blobs_quotas_expiry_and_orphan_sweep() {
                 id: "tx-1".to_string(),
                 from_node: "alice@mac".to_string(),
                 to_node: "bob@lap".to_string(),
+                to_handle: None,
                 transfer_type: "files".to_string(),
                 header_json: r#"{"id":"tx-1"}"#.to_string(),
                 expected_sha256: None,
@@ -749,6 +845,7 @@ fn transfers_atomic_blobs_quotas_expiry_and_orphan_sweep() {
             id: "tx-over-recip".to_string(),
             from_node: "alice@mac".to_string(),
             to_node: "bob@lap".to_string(),
+            to_handle: None,
             transfer_type: "files".to_string(),
             header_json: "{}".to_string(),
             expected_sha256: None,
@@ -767,6 +864,7 @@ fn transfers_atomic_blobs_quotas_expiry_and_orphan_sweep() {
                 id: "tx-2".to_string(),
                 from_node: "alice@mac".to_string(),
                 to_node: "carol@dev".to_string(),
+                to_handle: None,
                 transfer_type: "files".to_string(),
                 header_json: "{}".to_string(),
                 expected_sha256: None,
@@ -783,6 +881,7 @@ fn transfers_atomic_blobs_quotas_expiry_and_orphan_sweep() {
             id: "tx-over-global".to_string(),
             from_node: "alice@mac".to_string(),
             to_node: "dave@box".to_string(),
+            to_handle: None,
             transfer_type: "files".to_string(),
             header_json: "{}".to_string(),
             expected_sha256: None,
@@ -1732,6 +1831,7 @@ fn scheduler_unifies_exact_earliest_deadline_across_all_subsystems() {
                 id: "tx-s1".into(),
                 from_node: "alice@mac".into(),
                 to_node: "bob@lap".into(),
+                to_handle: None,
                 transfer_type: "files".into(),
                 header_json: "{}".into(),
                 expected_sha256: None,
@@ -1988,6 +2088,7 @@ fn edge_cases_session_pruning_set_subscriptions_and_staged_transfer_rollback() {
             id: "tx-staged".into(),
             from_node: "alice@mac".into(),
             to_node: "bob@lap".into(),
+            to_handle: None,
             transfer_type: "files".into(),
             header_json: "{}".into(),
             expected_sha256: Some("deadbeef".into()),
@@ -2008,6 +2109,7 @@ fn edge_cases_session_pruning_set_subscriptions_and_staged_transfer_rollback() {
                 id: "tx-rev".into(),
                 from_node: "alice@mac".into(),
                 to_node: "bob@lap".into(),
+                to_handle: None,
                 transfer_type: "files".into(),
                 header_json: "{}".into(),
                 expected_sha256: None,

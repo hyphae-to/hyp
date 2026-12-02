@@ -320,8 +320,61 @@ fn create_seeded_v1_db(path: &Path, enable_wal: bool) {
 }
 
 #[test]
+fn transfer_recipient_migration_preserves_legacy_handle_and_node_addressing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("node.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        run_migrations_with(&conn, None, &MIGRATIONS[..12]).unwrap();
+        for id in ["addressed", "node-addressed"] {
+            conn.execute(
+                "INSERT INTO transfers (id, from_node, to_node, transfer_type, header_json, sha256, size, sent_at, expires_at, state)
+                 VALUES (?1, 'alice@mac', 'bob@lap', 'files', '{}', 'digest', 9, ?2, ?3, 'pending')",
+                params![id, T0, T0 + 60_000],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO metadata (key, value) VALUES ('transfer_handle:addressed', 'recipient')",
+            [],
+        )
+        .unwrap();
+    }
+    let db = NodeDb::open(&path).unwrap();
+    let addressed = db.transfers().get("addressed").unwrap().unwrap();
+    assert_eq!(addressed.to_handle.as_deref(), Some("recipient"));
+    assert_eq!(
+        db.transfers()
+            .get("node-addressed")
+            .unwrap()
+            .unwrap()
+            .to_handle,
+        None
+    );
+    // Changes to the legacy hint after migration leave the durable recipient intact.
+    db.local()
+        .set_metadata("transfer_handle:addressed", "bystander")
+        .unwrap();
+    drop(db);
+    let reopened = NodeDb::open(&path).unwrap();
+    assert_eq!(
+        reopened.transfers().get("addressed").unwrap().unwrap(),
+        addressed
+    );
+    let wire = serde_json::to_value(&addressed).unwrap();
+    assert_eq!(wire["to_handle"], "recipient");
+    let mut legacy = wire;
+    legacy.as_object_mut().unwrap().remove("to_handle");
+    assert_eq!(
+        serde_json::from_value::<hyp_store::TransferRecord>(legacy)
+            .unwrap()
+            .to_handle,
+        None
+    );
+}
+
+#[test]
 fn registry_invariants_and_invalid_registry_rejection() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 12);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 13);
     assert_eq!(MIGRATIONS.len() as i64, CURRENT_SCHEMA_VERSION);
     let mut names = HashSet::new();
     for (idx, m) in MIGRATIONS.iter().enumerate() {

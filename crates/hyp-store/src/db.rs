@@ -25,7 +25,7 @@ use crate::transfers::{TransferLimits, TransferStore};
 use crate::types::now_ms;
 
 /// Current unified schema version stored in `schema_version`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 12;
+pub const CURRENT_SCHEMA_VERSION: i64 = 13;
 /// Maximum number of pre-migration `node.sqlite.v*.bak` backups retained per database directory.
 pub const MAX_MIGRATION_BACKUPS: usize = 3;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -132,6 +132,12 @@ pub const MIGRATIONS: &[Migration] = &[
         kind: MigrationKind::Sql(include_str!(
             "../migrations/0012_drop_unused_store_records.sql"
         )),
+    },
+    Migration {
+        version: 13,
+        name: "0013_transfer_recipient",
+        disable_foreign_keys: false,
+        kind: MigrationKind::Sql(include_str!("../migrations/0013_transfer_recipient.sql")),
     },
 ];
 

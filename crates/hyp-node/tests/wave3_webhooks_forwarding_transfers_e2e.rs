@@ -775,7 +775,9 @@ async fn wave3d_6a_transfer_stage_before_unpack_blocks_quarantines_and_allows() 
     let receiver =
         UnifiedNode::open(make_node_cfg("recv@server", NodeProfile::P2p, &recv_dir)).unwrap();
     register_session_with_handle(&sender, "s-send", "dev").await;
+    register_session_with_handle(&receiver, "s-other", "aaa-bystander").await;
     register_session_with_handle(&receiver, "s-recv", "ops").await;
+    let mut recipient_wakes = receiver.subscribe_local_inbox();
 
     // Attach a SecurityGatePipeline to receiver:
     // - Default Stage 1 attachment guard (blocks `.sh` unless allowlisted)
@@ -908,6 +910,18 @@ async fn wave3d_6a_transfer_stage_before_unpack_blocks_quarantines_and_allows() 
         .unwrap();
     assert_eq!(quarantined_rows.len(), 1);
     assert_eq!(quarantined_rows[0].gate_state, GateState::Quarantined);
+    assert!(
+        receiver
+            .db()
+            .local()
+            .list_quarantined(Some("s-other"), 20)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        recipient_wakes.try_recv().is_err(),
+        "quarantine must not wake a session"
+    );
 
     // 3. Allowed benign transfer unpacks cleanly into `received_transfers/<id>` with accurate `diskPath`.
     let ok_entry = stage_tar_entry(
@@ -921,6 +935,14 @@ async fn wave3d_6a_transfer_stage_before_unpack_blocks_quarantines_and_allows() 
         .await
         .expect("benign transfer must succeed");
     let final_file = received_root.join(&ok_res.id).join("report.txt");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), recipient_wakes.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        "s-recv"
+    );
+    assert!(receiver.peek_local_inbox("s-other", 20).unwrap().is_empty());
     assert_eq!(fs::read(&final_file).unwrap(), b"hello verified world");
     assert!(!staging_root.join(&ok_res.id).exists());
     let inbox = wait_for_mailbox_count(&receiver, "s-recv", 1).await;
