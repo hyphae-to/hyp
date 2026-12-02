@@ -416,6 +416,13 @@ function admittedSender(user, channel, isDm, allowlist) {
     (!allowedUsers || allowedUsers.has(user)) && (!allowedChannels || allowedChannels.has(channel));
 }
 
+// Keep JSON strings valid for the Rust receiver when a UTF-16 limit bisects an emoji.
+function truncateField(value, limit) {
+  const clipped = value.slice(0, limit);
+  const last = clipped.charCodeAt(clipped.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? clipped.slice(0, -1) : clipped;
+}
+
 function fileMetadata(files) {
   if (!Array.isArray(files)) return [];
   return files.filter((file) => file && typeof file === "object" && !Array.isArray(file)).slice(0, 10).map((file) => ({
@@ -561,19 +568,19 @@ async function handleEnvelope(envelope) {
       ...(!email && ev.subtype === "file_share" ? { files: fileMetadata(ev.files) } : {}),
     }),
   };
-  event.data.text = event.data.text.slice(0, 4000);
-  if (typeof event.data.from_name === "string") event.data.from_name = event.data.from_name.slice(0, 256);
+  event.data.text = truncateField(event.data.text, 4000);
+  if (typeof event.data.from_name === "string") event.data.from_name = truncateField(event.data.from_name, 256);
   if (Array.isArray(event.data.files)) {
     for (const file of event.data.files) {
       for (const key of ["id", "name", "mimetype"]) {
-        if (typeof file[key] === "string") file[key] = file[key].slice(0, key === "id" ? 128 : 256);
+        if (typeof file[key] === "string") file[key] = truncateField(file[key], key === "id" ? 128 : 256);
       }
     }
   }
   if (email) {
-    event.data.email_from = event.data.email_from.slice(0, 256);
-    event.data.email_from_name = event.data.email_from_name.slice(0, 256);
-    event.data.email_subject = event.data.email_subject.slice(0, 512);
+    event.data.email_from = truncateField(event.data.email_from, 256);
+    event.data.email_from_name = truncateField(event.data.email_from_name, 256);
+    event.data.email_subject = truncateField(event.data.email_subject, 512);
   }
   try { await mesh.send(target, event); } catch (error) { seen.delete(dedupKey); throw error; }
 }

@@ -1904,7 +1904,6 @@ test("Slack refuses startup with a missing or structurally invalid configured al
   }
 });
 
-
 test("Slack replies and reactions resolve inbound timestamps across channels, fail closed on collisions, and recheck policy", async () => {
   const policy = slackPolicy({ channels: ["COPEN", "CMAIL"], open_channels: ["COPEN", "CMAIL"] });
   const slack = await startSlackFixture({ SLACK_ALLOWLIST_FILE: policy.file, SLACK_DEFAULT_CHANNEL: "CMAIL" });
@@ -1975,4 +1974,20 @@ test("Slack file descriptors and sender names are bounded after redaction", asyn
   }
   assert.equal(data.secret_removed, true);
   assert.doesNotMatch(JSON.stringify(data), /ghp_|000000|PRIVATE_URL/);
+});
+
+
+test("Slack bounded fields preserve valid Unicode at truncation boundaries", async () => {
+  const policy = slackPolicy();
+  writeFileSync(policy.file, JSON.stringify({ ...policy.config,
+    owner: { id: "UOWNER", name: "N".repeat(255) + "🚀tail" } }));
+  const slack = await startSlackFixture({ SLACK_ALLOWLIST_FILE: policy.file, SLACK_REDACT: "1" });
+  slack.deliver({ ...slackEvent("UOWNER", "DOWNER", "94.1"), subtype: "file_share",
+    text: "T".repeat(3999) + "🚀tail", files: [{ id: "I".repeat(127) + "🚀tail",
+      name: "N".repeat(255) + "🚀tail", mimetype: "M".repeat(255) + "🚀tail" }] });
+  await until(() => slack.events.length === 1, "Unicode boundary message");
+  const data = slack.events[0].data;
+  assert.equal(data.from_name, "N".repeat(255));
+  assert.equal(data.text, "T".repeat(3999));
+  assert.deepEqual(data.files, [{ id: "I".repeat(127), name: "N".repeat(255), mimetype: "M".repeat(255) }]);
 });
