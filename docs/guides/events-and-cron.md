@@ -49,7 +49,7 @@ Choose the ingestion mode that fits your network topology:
 
 | Mode | Best Topology | Latency | Event Coverage | Auth / Secrets |
 | --- | --- | --- | --- | --- |
-| **Compiled-in `github-webhook`** *(recommended when reachable)* | Hub / Server (`profile: router`) or laptop behind Tailscale Funnel / Cloudflare Tunnel | `<1–2s` real-time | **All GitHub events**, including live Actions CI (`workflow_run`, `check_run`) | Shared HMAC-SHA256 secret only (`X-Hub-Signature-256`) — zero GitHub PAT |
+| **Compiled-in `github-webhook`** *(recommended when reachable)* | Hub / Server (`profile: router`) or laptop behind Tailscale Funnel / Cloudflare Tunnel | `<1–2s` real-time | Normalized repository events including live Actions CI (`workflow_run`, `check_run`), deployments, and deployment statuses | Shared HMAC-SHA256 secret only (`X-Hub-Signature-256`) — zero GitHub PAT |
 | **Compiled-in `github-public` + `repoTokens`** *(zero-infra NAT fallback)* | Local laptop behind NAT (or public read-only node) | ~30s avg / 60s max (`304 = 0` quota) | Pushes, PRs, issues, comments, reviews, releases *(GitHub `/events` does NOT emit `workflow_run` / `check_run`)* | Optional fine-grained read-only PAT per owner via `repoTokens` (5,000 req/hr per owner; 60 req/hr public unauthenticated) |
 
 ### Option A: Subscribe to a Public Node (zero GitHub token)
@@ -110,7 +110,7 @@ Restart the service (`hyp service restart`). Tokens resolve strictly by specific
 
 ## 3. Repository, Alertmanager, and generic webhooks
 
-Add a native [GitHub repository webhook source](../plugins.md#repository-webhook-setup) for signed deliveries from repositories you manage. On a hub with guest pairing, grant access to the private `github-webhooks` topic separately from public GitHub polling.
+Add a native GitHub repository webhook source for signed deliveries from repositories you manage. For deployment tracking, select **Deployments** and **Deployment statuses** in GitHub and subscribe to the webhook topic. On a hub with guest pairing, grant access to the private `github-webhooks` topic separately from public GitHub polling. [Repository webhook setup and local subscriber example](../plugins.md#repository-webhook-setup)
 
 Use the [Prometheus or generic webhook plugins](../plugins.md#webhook-plugin-migration) for Alertmanager and signed HTTP event streams.
 
