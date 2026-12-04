@@ -9,6 +9,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "skillshare/hooks.rs"]
+mod hooks;
+
 fn manager() -> PathBuf {
     let output = Command::new("which")
         .arg("skillshare")
@@ -39,12 +42,23 @@ impl Fixture {
         Self { root, home, tools }
     }
     fn run(&self, command: &str, harness: &str, extra: &[&str]) -> (bool, Value) {
+        self.run_with_env(command, harness, extra, &[])
+    }
+    fn run_with_env(
+        &self,
+        command: &str,
+        harness: &str,
+        extra: &[&str],
+        env: &[(&str, &Path)],
+    ) -> (bool, Value) {
         let output = Command::new(env!("CARGO_BIN_EXE_hyp"))
+            .current_dir(&self.home)
             .env_clear()
             .env("HOME", &self.home)
             .env("PATH", &self.tools)
             .env("HYPHAE_SECRET_BACKEND", "file")
             .env("TMPDIR", self.root.path())
+            .envs(env.iter().copied())
             .args([command, "--harness", harness, "--home"])
             .arg(&self.home)
             .args(extra)

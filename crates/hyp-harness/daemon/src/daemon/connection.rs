@@ -16,9 +16,7 @@ use crate::call_registry::{
 use hyp_harness_ipc::caller::is_valid_session_token;
 use hyp_harness_ipc::hints::is_valid_terminal_id;
 use hyp_harness_ipc::protocol::HarnessKind;
-use hyp_harness_ipc::sock::{
-    MAX_SOCKET_LINE_BYTES, read_bounded_line_async, write_ndjson_line_async,
-};
+use hyp_harness_ipc::sock::{BoundedLineBuffer, MAX_SOCKET_LINE_BYTES, write_ndjson_line_async};
 use hyp_harness_transport::transport::herdr::{
     DEFAULT_HERDR_BIN, HerdrProbeOutcome, probe_herdr_terminal_detailed,
 };
@@ -154,6 +152,7 @@ pub(super) async fn handle_connection<R, W>(
 {
     let conn_id = daemon.next_seq();
     let mut reader = BufReader::new(read_half);
+    let mut line = BoundedLineBuffer::default();
     let mut bridge_revision = daemon.bridges.subscribe();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let (chan_tx, mut chan_rx) = mpsc::channel::<ChannelDeliverCommand>(1);
@@ -176,7 +175,7 @@ pub(super) async fn handle_connection<R, W>(
         }
 
         let ev = tokio::select! {
-            res = read_bounded_line_async(&mut reader, MAX_SOCKET_LINE_BYTES) => Ev::Line(res),
+            res = line.read_line(&mut reader, MAX_SOCKET_LINE_BYTES) => Ev::Line(res),
             msg = out_rx.recv() => Ev::Push(msg),
             cmd = chan_rx.recv() => Ev::ChannelCmd(cmd),
             oc_cmd = oc_wake_rx.recv() => Ev::OpenClawWakeCmd(oc_cmd),

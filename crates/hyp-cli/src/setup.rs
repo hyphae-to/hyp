@@ -5,6 +5,11 @@
 //! `gemini`, `openclaw`, `herdr`, `t3`) idempotently, preserving existing user JSON/TOML settings
 //! and pointing hooks & MCP entries directly to the static Rust `hyp` binary.
 
+mod session_hooks;
+
+use session_hooks::{SessionHooks, configure_session_hooks};
+pub(crate) use session_hooks::{ambiguous_hook_callback, same_hook_callback};
+
 use crate::config_file::{
     ensure_dir, ensure_v2_node_json_defaults, kv_tool_override, open_secret_store, profile_as_str,
     read_json_object_or_empty, read_json_value, resolve_config_path_for_read,
@@ -2641,7 +2646,7 @@ impl StatusLineHarness {
 
 /// Splits a POSIX-style shell command line into words, honoring single quotes,
 /// double quotes, and backslash escapes without panicking on malformed input.
-fn split_shell_words(cmd: &str) -> Vec<String> {
+pub(crate) fn split_shell_words(cmd: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut in_word = false;
@@ -3203,12 +3208,7 @@ impl HarnessSpec {
                 HarnessKind::Antigravity => warnings.push("Skillshare's Antigravity MCP target writes a global config, while Hyphae uses its plugin config; the plugin remains directly managed. Skills use Skillshare.".into()),
                 HarnessKind::Openclaw | HarnessKind::Herdr | HarnessKind::T3 => warnings.push(format!("Skillshare has no native {} MCP target; its existing Hyphae integration remains directly managed. Skills use Skillshare.", self.kind.as_str())),
                 HarnessKind::Codex => warnings.push("Skillshare cannot preserve Codex-only optional CODEX_HOME/HYPHAE_SOCKET forwarding in one shared hyphae definition; Codex MCP remains directly managed. Skills use Skillshare.".into()),
-                HarnessKind::Claude => {
-                    if options.claude_profiles.iter().any(|p| !p.is_default_home) {
-                        return Err("Skillshare MCP account profiles need explicit target mapping; preserved existing Claude profile configurations".into());
-                    }
-                    for profile in options.claude_profiles { manager.configure_mcp(self.kind, &profile.mcp_file, bin, options.socket, options.dry_run)?; }
-                }
+                HarnessKind::Claude => {} // Configure each selected account alongside its hooks.
                 kind => {
                     let path = match kind {
                         HarnessKind::Cursor => spec(kind).config_location(home).join("mcp.json"),
@@ -3216,7 +3216,7 @@ impl HarnessSpec {
                         HarnessKind::Gemini => spec(kind).config_location(home),
                         _ => unreachable!(),
                     };
-                    manager.configure_mcp(kind, &path, bin, options.socket, options.dry_run)?;
+                    manager.configure_mcp(kind, kind.as_str(), &path, bin, options.socket, options.dry_run)?;
                     warnings.push("Skillshare owns MCP server hyphae; native per-server settings and tool namespaces are preserved.".into());
                 }
             }
@@ -3398,22 +3398,52 @@ fn setup_claude(
     let dry_run = opts.dry_run;
 
     let mut files = Vec::new();
-    let claude_summary_note = if opts.no_skills || opts.no_commands {
-        "Claude MCP and hooks configured (existing settings preserved)."
-    } else {
-        "Claude MCP, hooks, slash commands, and tailored runtime skill configured (existing settings preserved)."
-    };
-    let mut notes = vec![claude_summary_note.to_string()];
+    let mut notes = Vec::new();
 
+    let manager = crate::skillshare::Skillshare::detect(home);
+    // Resolve every selected account before writing the first one.
+    let targets = opts
+        .claude_profiles
+        .iter()
+        .map(|profile| {
+            manager
+                .as_ref()
+                .map(|m| m.profile_target(HarnessKind::Claude, &profile.config_dir))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut seen_mcp = BTreeSet::new();
     let mut seen_settings = BTreeSet::new();
     let mut seen_commands = BTreeSet::new();
 
-    for profile in opts.claude_profiles {
+    for (profile, target) in opts.claude_profiles.iter().zip(targets) {
+        let settings_file = profile.settings_file();
+        let new_settings = seen_settings.insert(canonical_dedup_key(&settings_file));
+        if new_settings {
+            let hooks = configure_session_hooks(
+                manager.as_ref().zip(target.as_deref()),
+                HarnessKind::Claude,
+                &settings_file,
+                bin,
+                socket,
+                dry_run,
+            )?;
+            if hooks != SessionHooks::Disabled || opts.statusline {
+                files.push(settings_file.display().to_string());
+            }
+            notes.push(format!("{} ({})", hooks.note(), settings_file.display()));
+        }
         // 1. Profile-local `.claude.json` (distinct per CLAUDE_CONFIG_DIR profile!).
-        if crate::skillshare::Skillshare::detect(home).is_none()
-            && seen_mcp.insert(canonical_dedup_key(&profile.mcp_file))
-        {
+        if let Some((manager, target)) = manager.as_ref().zip(target.as_deref()) {
+            manager.configure_mcp(
+                HarnessKind::Claude,
+                target,
+                &profile.mcp_file,
+                bin,
+                socket,
+                dry_run,
+            )?;
+        } else if seen_mcp.insert(canonical_dedup_key(&profile.mcp_file)) {
             let mut mcp_doc = read_json_object_or_empty(&profile.mcp_file)?;
             let mut servers = mcp_doc
                 .get("mcpServers")
@@ -3439,107 +3469,24 @@ fn setup_claude(
             servers.insert("hyphae".to_string(), Value::Object(hyphae_entry));
             mcp_doc.insert("mcpServers".to_string(), Value::Object(servers));
             maybe_write_json(&profile.mcp_file, &Value::Object(mcp_doc), false, dry_run)?;
-            files.push(profile.mcp_file.display().to_string());
         }
+        files.push(profile.mcp_file.display().to_string());
 
         // 2. Profile `settings.json` (deduplicated across symlinked targets; atomic write preserves symlink!).
-        let settings_file = profile.settings_file();
-        if seen_settings.insert(canonical_dedup_key(&settings_file)) {
+        if new_settings && opts.statusline {
+            // A manager sync may have just updated this same file.
             let mut settings_doc = read_json_object_or_empty(&settings_file)?;
-            let mut hooks = settings_doc
-                .get("hooks")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            hooks.insert(
-                "SessionStart".to_string(),
-                merge_hook_groups(
-                    hooks.get("SessionStart"),
-                    json!({
-                        "hooks": [{
-                            "type": "command",
-                            "command": hook_command(bin, "claude", "session-start", socket),
-                            "statusMessage": "Hyphae · Register session",
-                            "timeout": 10
-                        }]
-                    }),
-                ),
-            );
-            hooks.insert(
-                "UserPromptSubmit".to_string(),
-                merge_hook_groups(
-                    hooks.get("UserPromptSubmit"),
-                    json!({
-                        "hooks": [{
-                            "type": "command",
-                            "command": hook_command(bin, "claude", "user-prompt-submit", socket),
-                            "statusMessage": "Hyphae · Inject queued messages",
-                            "timeout": 10
-                        }]
-                    }),
-                ),
-            );
-            hooks.insert(
-                "PreToolUse".to_string(),
-                merge_hook_groups(
-                    hooks.get("PreToolUse"),
-                    json!({
-                        "matcher": "mcp__hyphae__.*",
-                        "hooks": [{
-                            "type": "command",
-                            "command": hook_command(bin, "claude", "pre-tool-use", socket),
-                            "statusMessage": "Hyphae · Verify MCP caller",
-                            "timeout": 10
-                        }]
-                    }),
-                ),
-            );
-            hooks.insert(
-                "PostToolUse".to_string(),
-                merge_hook_groups(
-                    hooks.get("PostToolUse"),
-                    json!({
-                        "matcher": ".*",
-                        "hooks": [{
-                            "type": "command",
-                            "command": hook_command(bin, "claude", "post-tool-use", socket),
-                            "statusMessage": "Hyphae · Deliver inbox messages",
-                            "timeout": 10
-                        }]
-                    }),
-                ),
-            );
-            hooks.insert(
-                "Stop".to_string(),
-                merge_hook_groups(
-                    hooks.get("Stop"),
-                    json!({
-                        "hooks": [{
-                            "type": "command",
-                            "command": hook_command(bin, "claude", "stop", socket),
-                            "statusMessage": "Hyphae · Check inbox on turn end",
-                            "timeout": 10
-                        }]
-                    }),
-                ),
-            );
-            settings_doc.insert("hooks".to_string(), Value::Object(hooks));
-
-            if opts.statusline {
-                let chain_path = claude_chain_file_path(home, profile, opts.state_dir);
-                configure_statusline_in_doc(
-                    &mut settings_doc,
-                    StatusLineHarness::Claude,
-                    &chain_path,
-                    bin,
-                    opts,
-                    &mut files,
-                    &mut notes,
-                )?;
-            }
-
+            let chain_path = claude_chain_file_path(home, profile, opts.state_dir);
+            configure_statusline_in_doc(
+                &mut settings_doc,
+                StatusLineHarness::Claude,
+                &chain_path,
+                bin,
+                opts,
+                &mut files,
+                &mut notes,
+            )?;
             maybe_write_json(&settings_file, &Value::Object(settings_doc), false, dry_run)?;
-            files.push(settings_file.display().to_string());
         }
 
         // 3. Slash commands (pure Markdown, zero JS/TS).
@@ -3629,101 +3576,40 @@ fn setup_codex(
     skill_ctx: &SetupSkillContext,
 ) -> Result<HarnessSetupOutcome, String> {
     let dry_run = opts.dry_run;
-    let config_toml = codex_mcp_config_path(home);
+    let manager = crate::skillshare::Skillshare::detect(home);
+    let directory = spec(HarnessKind::Codex).config_location(home);
+    let config_toml = directory.join("config.toml");
+    let target = manager
+        .as_ref()
+        .map(|m| m.profile_target(HarnessKind::Codex, &directory))
+        .transpose()?;
     let hooks_file = config_toml.with_file_name("hooks.json");
     let mcp = CodexMcpConfig::read(&config_toml, bin, opts.socket)?;
-    mcp.write(&config_toml, dry_run)?;
     let socket = mcp.socket.as_deref();
+    let hooks = configure_session_hooks(
+        manager.as_ref().zip(target.as_deref()),
+        HarnessKind::Codex,
+        &hooks_file,
+        bin,
+        socket,
+        dry_run,
+    )?;
+    // A user can approve or disable Codex hooks during a Skillshare sync.
+    // Merge the MCP block into the current TOML so those decisions survive.
+    let latest = CodexMcpConfig::read(&config_toml, bin, opts.socket)?;
+    if latest.socket != mcp.socket {
+        return Err(
+            "Codex MCP socket changed during hook setup. Rerun setup to reconcile the callbacks."
+                .into(),
+        );
+    }
+    latest.write(&config_toml, dry_run)?;
 
-    let mut hooks_doc = read_json_object_or_empty(&hooks_file)?;
-    let mut hooks = hooks_doc
-        .get("hooks")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    hooks.insert(
-        "SessionStart".to_string(),
-        merge_hook_groups(
-            hooks.get("SessionStart"),
-            json!({
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_command(bin, "codex", "session-start", socket),
-                    "statusMessage": "Hyphae · Register session",
-                    "timeout": 10
-                }]
-            }),
-        ),
-    );
-    hooks.insert(
-        "UserPromptSubmit".to_string(),
-        merge_hook_groups(
-            hooks.get("UserPromptSubmit"),
-            json!({
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_command(bin, "codex", "user-prompt-submit", socket),
-                    "statusMessage": "Hyphae · Inject queued messages",
-                    "timeout": 10
-                }]
-            }),
-        ),
-    );
-    hooks.insert(
-        "PreToolUse".to_string(),
-        merge_hook_groups(
-            hooks.get("PreToolUse"),
-            json!({
-                "matcher": ".*hyp_.*",
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_command(bin, "codex", "pre-tool-use", socket),
-                    "statusMessage": "Hyphae · Verify MCP caller",
-                    "timeout": 10
-                }]
-            }),
-        ),
-    );
-    hooks.insert(
-        "PostToolUse".to_string(),
-        merge_hook_groups(
-            hooks.get("PostToolUse"),
-            json!({
-                "matcher": ".*",
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_command(bin, "codex", "post-tool-use", socket),
-                    "statusMessage": "Hyphae · Deliver inbox messages",
-                    "timeout": 10
-                }]
-            }),
-        ),
-    );
-    hooks.insert(
-        "Stop".to_string(),
-        merge_hook_groups(
-            hooks.get("Stop"),
-            json!({
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_command(bin, "codex", "stop", socket),
-                    "statusMessage": "Hyphae · Check inbox on turn end",
-                    "timeout": 10
-                }]
-            }),
-        ),
-    );
-    hooks_doc.insert("hooks".to_string(), Value::Object(hooks));
-    maybe_write_json(&hooks_file, &Value::Object(hooks_doc), false, dry_run)?;
-
-    let mut files = vec![
-        config_toml.display().to_string(),
-        hooks_file.display().to_string(),
-    ];
-    let mut notes = vec![
-        "Codex config.toml block, hooks.json, and tailored runtime skill configured idempotently."
-            .to_string(),
-    ];
+    let mut files = vec![config_toml.display().to_string()];
+    let mut notes = vec![hooks.note().into()];
+    if hooks != SessionHooks::Disabled {
+        files.push(hooks_file.display().to_string());
+    }
     maybe_install_harness_runtime_skills(
         HarnessKind::Codex,
         home,

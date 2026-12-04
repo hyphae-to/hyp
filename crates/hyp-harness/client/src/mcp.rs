@@ -11,8 +11,8 @@
 
 use hyp_harness_ipc::protocol::{HarnessKind, TransportHintFields, normalize_mesh_tool_name};
 use hyp_harness_ipc::sock::{
-    DaemonReadHalf, DaemonWriteHalf, MAX_SOCKET_LINE_BYTES, connect_daemon_async,
-    read_bounded_line_async, write_ndjson_line_async,
+    BoundedLineBuffer, DaemonReadHalf, DaemonWriteHalf, MAX_SOCKET_LINE_BYTES,
+    connect_daemon_async, write_ndjson_line_async,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -571,6 +571,7 @@ struct PendingReq {
 
 struct DaemonConn {
     reader: BufReader<DaemonReadHalf>,
+    line: BoundedLineBuffer,
     writer: DaemonWriteHalf,
 }
 
@@ -599,6 +600,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let ephemeral_client_id = options.ephemeral.then(generate_uuid_v4);
+    let mut stdin_line = BoundedLineBuffer::default();
     let mut conn: Option<DaemonConn> = None;
     let mut channel_resume: Option<Value> = None;
     let mut initialized = false;
@@ -646,6 +648,7 @@ where
         }
         Some(DaemonConn {
             reader: BufReader::new(r),
+            line: BoundedLineBuffer::default(),
             writer: w,
         })
     }
@@ -695,7 +698,7 @@ where
                 if stdin_eof {
                     std::future::pending().await
                 } else {
-                    read_bounded_line_async(&mut stdin, MAX_SOCKET_LINE_BYTES).await
+                    stdin_line.read_line(&mut stdin, MAX_SOCKET_LINE_BYTES).await
                 }
             } => {
                 match res {
@@ -705,7 +708,7 @@ where
             }
             res = async {
                 if let Some(c) = conn.as_mut() {
-                    read_bounded_line_async(&mut c.reader, MAX_SOCKET_LINE_BYTES).await
+                    c.line.read_line(&mut c.reader, MAX_SOCKET_LINE_BYTES).await
                 } else {
                     std::future::pending().await
                 }
@@ -1459,8 +1462,11 @@ mod tests {
         assert_eq!(extract_meta_call_id(json!({}).as_object()), None);
     }
 
-    async fn run_mock_mcp_server<R, W>(r: R, mut w: W)
-    where
+    async fn run_mock_mcp_server<R, W>(
+        r: R,
+        mut w: W,
+        request_started: tokio::sync::oneshot::Receiver<()>,
+    ) where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
@@ -1477,7 +1483,8 @@ mod tests {
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(ready["type"], "channel.ready");
 
-        // Push a channel.deliver notification to the MCP shim!
+        // Interrupt the shim while it is waiting for the rest of the host request.
+        request_started.await.unwrap();
         write_ndjson_line_async(
             &mut w,
             &json!({"type": "channel.deliver", "delivery": 7, "text": "push-from-daemon"}),
@@ -1515,6 +1522,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_handles_jsonrpc_errors_meta_call_id_and_claude_channel_push() {
         let dir = tempfile::tempdir().unwrap();
+        let (request_started, wait_for_request) = tokio::sync::oneshot::channel();
         #[cfg(unix)]
         let (sock_path, server_task) = {
             let sock_path = dir.path().join("mock.sock");
@@ -1522,7 +1530,7 @@ mod tests {
             let task = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (r, w) = stream.into_split();
-                run_mock_mcp_server(r, w).await;
+                run_mock_mcp_server(r, w, wait_for_request).await;
             });
             (sock_path, task)
         };
@@ -1535,12 +1543,13 @@ mod tests {
             let task = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (r, w) = stream.into_split();
-                run_mock_mcp_server(r, w).await;
+                run_mock_mcp_server(r, w, wait_for_request).await;
             });
             (addr_file, task)
         };
 
-        let (mut client_w, server_r) = tokio::io::duplex(8192);
+        // A one-byte pipe makes the shim consume the prefix before the daemon can push.
+        let (mut client_w, server_r) = tokio::io::duplex(1);
         let (server_w, client_r) = tokio::io::duplex(8192);
         let mut out_lines = BufReader::new(client_r).lines();
 
@@ -1569,7 +1578,7 @@ mod tests {
         assert_eq!(init_res["result"]["protocolVersion"], "2025-06-18");
         assert!(init_res["result"]["capabilities"]["experimental"]["claude/channel"].is_object());
 
-        // 2. notifications/initialized -> triggers channel.ready -> daemon pushes channel.deliver
+        // 2. The daemon pushes channel.deliver while a host frame is incomplete.
         client_w
             .write_all(
                 format!(
@@ -1580,10 +1589,23 @@ mod tests {
             )
             .await
             .unwrap();
+        client_w.write_all(b"{\"jsonrpc\":\"2.0\",").await.unwrap();
+        request_started.send(()).unwrap();
         let push_notif: Value =
             serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(push_notif["method"], "notifications/claude/channel");
         assert_eq!(push_notif["params"]["content"], "push-from-daemon");
+        client_w
+            .write_all(b"\"id\":6,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let ping_line = tokio::time::timeout(Duration::from_secs(5), out_lines.next_line())
+            .await
+            .expect("lost partially read host frame during daemon notification")
+            .unwrap()
+            .unwrap();
+        let ping_response: Value = serde_json::from_str(&ping_line).unwrap();
+        assert_eq!(ping_response, json!({"jsonrpc":"2.0", "id":6, "result":{}}));
 
         // 3. Unknown method -> -32601
         client_w
