@@ -159,15 +159,10 @@ fn install_skill_detects_fake_harnesses_and_writes_exact_skill_files() {
         ".agents/skills/hyphae-setup/SKILL.md",
     ]
     .map(|relative| home.join(relative));
-    let stock = fs::read_to_string(repo_setup_skill_path())
-        .unwrap()
-        .replace("hyp-setup", "hyphae-setup")
-        .replace("skills/hyp-mesh/", "skills/hyphae/")
-        .replace("skills/hyp-schedule/", "skills/hyphae-schedule/")
-        .replace("/skills/hyp-panel/", "/skills/hyphae-panel/");
+    let stock = include_str!("common/hyphae-setup-v0.5.0.md");
     for path in &legacy_paths {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, &stock).unwrap();
+        fs::write(path, stock).unwrap();
     }
     let legacy_custom = home.join(".cursor/skills/hyphae-setup/SKILL.md");
     fs::create_dir_all(legacy_custom.parent().unwrap()).unwrap();

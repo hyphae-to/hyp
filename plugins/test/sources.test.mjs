@@ -84,6 +84,7 @@ function startPlugin(name, env, { targets = [name], ackWith } = {}) {
     const msg = JSON.parse(line);
     if (msg.method !== "hyphae/publish") return;
     const reply = ackWith ? ackWith(msg, events.length) : { result: { status: "stored" } };
+    if (!reply) return; // Hold the response to exercise an outstanding publish at shutdown.
     if (Object.hasOwn(reply, "result")) events.push({ to: msg.params.to, event: msg.params.event });
     channel.write(JSON.stringify({ jsonrpc: "2.0", ...reply, id: msg.id }) + "\n");
   });
@@ -102,6 +103,7 @@ function startPlugin(name, env, { targets = [name], ackWith } = {}) {
   }));
   return {
     events,
+    terminate: () => child.kill("SIGTERM"),
     stderr: () => stderr,
     exited: () => until(() => exit, `${name} exit`),
     webhookUrl: async () => {
@@ -137,6 +139,8 @@ test("plugins refuse to start without credentials or with a non-HTTPS provider b
     ["gmail", { GOOGLE_REFRESH_TOKEN: "r" }, /GOOGLE_CLIENT_ID/],
     ["gmail", { GOOGLE_CLIENT_ID: "c" }, /GOOGLE_REFRESH_TOKEN/],
     ["gmail", { GOOGLE_CLIENT_ID: "c", GOOGLE_REFRESH_TOKEN: "r", GOOGLE_TOKEN_URL: "http://example.com/token" }, /GOOGLE_TOKEN_URL must use https:/],
+    ["gcp-pubsub", {}, /PUBSUB_SUBSCRIPTION/],
+    ["gcp-pubsub", { PUBSUB_SUBSCRIPTION: "projects/test/subscriptions/sub", PUBSUB_TOPIC: "projects/test/topics/topic", PUBSUB_EMULATOR_HOST: "192.0.2.1:8085" }, /loopback/],
     ["google-calendar", { GOOGLE_CLIENT_ID: "c" }, /GOOGLE_REFRESH_TOKEN/],
   ];
   await Promise.all(cases.map(async ([name, env, expected]) => {
@@ -951,7 +955,7 @@ test("sdk: a bridge that crashes after connecting exits instead of hanging as 'r
 // Onboarding trees (hyphae.onboarding/v1)
 // ---------------------------------------------------------------------------------------
 
-const SOURCE_PLUGINS = ["agentmail", "sentry", "gmail", "google-calendar", "vercel", "notion"];
+const SOURCE_PLUGINS = ["agentmail", "sentry", "gmail", "google-calendar", "gcp-pubsub", "vercel", "notion"];
 const STEP_TYPES = new Set(["ask", "input", "secret", "human", "run", "config", "verify", "subtree", "done"]);
 const nextTargets = (next) => (next === undefined ? [] : typeof next === "string" ? [next] : Object.values(next.cases));
 
@@ -1009,7 +1013,7 @@ test("every event-source plugin ships a valid onboarding tree that follows the g
       assert.equal(tree.steps.expose.type, "verify");
       assert.equal(tree.steps.expose.command, "hyp pair list --json");
     }
-    assert.equal(tree.steps.done.subscribe.arguments.topic.cases.local, `local.${name}`);
+    assert.equal(tree.steps.done.subscribe.arguments.topic.cases.local, `local.${entry.targets[0]}`);
   }
 });
 
@@ -1027,4 +1031,64 @@ test("the setup skill's root tree is valid and its plugin catalog matches the sh
     assert.equal(option.label, tree.title, `catalog label for ${option.value}`);
   }
   assert.match(root.steps.plugin_each.from, /onboardingPath/);
+});
+
+test("Pub/Sub SIGTERM with an outstanding publish leaves the current lease unacknowledged", async () => {
+  const sub = "projects/test/subscriptions/sub";
+  const provider = await mockServer(({ url }) => url === `/v1/${sub}:pull` ? {
+    json: { receivedMessages: [{ ackId: "lease-1", message: { messageId: "123", data: "QQ==" } }] },
+  } : { json: {} });
+  let waiting = false;
+  const plugin = startPlugin("gcp-pubsub", {
+    PUBSUB_SUBSCRIPTION: sub, PUBSUB_TOPIC: "projects/test/topics/topic",
+    PUBSUB_EMULATOR_HOST: new URL(provider.base).host,
+  }, { ackWith: () => { waiting = true; } });
+  await until(() => waiting, "outstanding Pub/Sub publish");
+  plugin.terminate();
+  assert.equal((await plugin.exited()).code, 0);
+  assert.deepEqual(provider.requests.map((req) => req.url), [`/v1/${sub}:pull`]);
+});
+
+test("Pub/Sub refreshes ADC after a 401 and reuses the token for acknowledgment", async () => {
+  const dir = tempDir();
+  const marker = join(dir, "calls");
+  const helper = join(dir, process.platform === "win32" ? "gcloud.cmd" : "gcloud");
+  // A local stand-in exercises the same command, argv and stdout boundary as gcloud.
+  writeFileSync(helper, process.platform === "win32" ? [
+    "@echo off", 'if not "%*"=="auth application-default print-access-token --quiet" exit /b 2',
+    "echo call>>%ADC_CALLS%", "echo synthetic-test-token", "echo helper-stderr-marker 1>&2",
+  ].join("\r\n") : [
+    "#!/bin/sh", '[ "$*" = "auth application-default print-access-token --quiet" ] || exit 2',
+    'echo call >> "$ADC_CALLS"', "echo synthetic-test-token", "echo helper-stderr-marker >&2",
+  ].join("\n"), { mode: 0o700 });
+  const provider = await mockServer(({ url, headers }) => {
+    if (headers.authorization !== "Bearer synthetic-test-token") return { status: 403, json: {} };
+    if (url.endsWith(":pull")) {
+      if (provider.requests.length === 1) return { status: 401, json: { error: "provider-token-marker" } };
+      if (provider.requests.length === 2) return { json: { receivedMessages: [{
+        ackId: "test-lease", message: { messageId: "321", attributes: { sample: "test" } },
+      }] } };
+    }
+    return { json: {} };
+  });
+  const preload = join(dir, "offline.cjs");
+  writeFileSync(preload, `
+    const localFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const url = new URL(input);
+      if (url.origin !== "https://pubsub.googleapis.com" || init.redirect !== "error") throw Error("unexpected request");
+      return localFetch(process.env.TEST_PUBSUB_ORIGIN + url.pathname, init);
+    };
+  `);
+  const plugin = startPlugin("gcp-pubsub", {
+    HOME: dir, PATH: dir, ADC_CALLS: marker, NODE_OPTIONS: `--require "${preload}"`,
+    PUBSUB_SUBSCRIPTION: "projects/test/subscriptions/sub", PUBSUB_TOPIC: "projects/test/topics/topic",
+    TEST_PUBSUB_ORIGIN: provider.base,
+  });
+  await until(() => provider.requests.some((req) => req.url.endsWith(":acknowledge")), "ADC-authenticated ack");
+  plugin.terminate();
+  await plugin.exited();
+  assert.equal(readFileSync(marker, "utf8").trim().split(/\r?\n/).length, 2);
+  assert.equal(plugin.events.length, 1);
+  assert.doesNotMatch(plugin.stderr(), /synthetic-test-token|helper-stderr-marker|provider-token-marker/);
 });

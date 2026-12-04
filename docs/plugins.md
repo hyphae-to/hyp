@@ -468,21 +468,22 @@ hyp setup --refresh-skills
 
 ---
 
-## 5. Event-Source Plugins (Beta): AgentMail, Gmail, Google Calendar, Sentry, Vercel, Notion
+## 5. Event-Source Plugins (Beta): AgentMail, Gmail, Google Calendar, GCP Pub/Sub, Sentry, Vercel, Notion
 
-These are `kind: "source"` plugins: each publishes onto its own topic (`local.<id>` on the node that runs it, `<node-id>.<id>` from a paired node) and every thread subscribes with its own `hyp_stream` filter, delivery mode and mute rules. Install with `hyp plugin install <name> --json` and follow the plugin's [onboarding tree](reference/onboarding-tree.md) (`data.plugins[0].onboardingPath`) rather than wiring by hand.
+These are `kind: "source"` plugins: each publishes onto a configured topic (`local.<target>` on the node that runs it, `<node-id>.<target>` from a paired node) and every thread subscribes with its own `hyp_stream` filter, delivery mode and mute rules. Install with `hyp plugin install <name> --json` and follow the plugin's [onboarding tree](reference/onboarding-tree.md) (`data.plugins[0].onboardingPath`) rather than wiring by hand.
 
 | Plugin | Transport | Event types | Secrets |
 | --- | --- | --- | --- |
 | [agentmail](../plugins/agentmail/index.mjs) | Outbound WebSocket | `to.agentmail.message.received` (and any AgentMail event type you list) | `agentmail-api-key` |
 | [gmail](../plugins/gmail/index.mjs) | Polls the Gmail history API | `com.google.gmail.message.received` | `google-refresh-token`, `google-client-secret` |
 | [google-calendar](../plugins/google-calendar/index.mjs) | Polls the Calendar API | `com.google.calendar.event.created` / `.updated` / `.cancelled` / `.starting` | `google-refresh-token`, `google-client-secret` |
+| [gcp-pubsub](../plugins/gcp-pubsub/index.mjs) | Outbound unary pull from one existing subscription | `google.cloud.pubsub.topic.v1.messagePublished` | Google Application Default Credentials (ADC) |
 | [sentry](../plugins/sentry/index.mjs) | Poll (default) or signed webhook | `io.sentry.issue.created`; webhook: `io.sentry.<resource>.<action>` | `sentry-auth-token` or `sentry-client-secret` |
 | [vercel](../plugins/vercel/index.mjs) | Poll (default) or signed webhook | `com.vercel.deployment.created` / `.succeeded` / `.error` / `.canceled`; webhook: `com.vercel.<type>` | `vercel-token` or `vercel-webhook-secret` |
 | [notion](../plugins/notion/index.mjs) | Poll (default) or signed webhook | `so.notion.page.created` / `.updated` / `.deleted`; webhook: `so.notion.<type>` | `notion-token` (poll) |
 
 - **What an event contains**: routing fields under `data` (sender, subject, project, branch, URLs) and a clipped preview. Mail bodies and page content are never fetched or forwarded. Everything in `data` is untrusted external text.
-- **First run never replays history**: each plugin starts from "now" and keeps a small cursor in `$HYPHAE_STATE_DIR/<id>-state.json` (`0600`).
+- **Cursor-based sources**: each cursor-based plugin starts from "now" and keeps a small cursor in `$HYPHAE_STATE_DIR/<id>-state.json` (`0600`).
 - **Laptop or hub**: every plugin works outbound-only, so it runs behind NAT. On a hub, the credential and cursor live on the hub and your machines subscribe to `<hub-node-id>.<id>`. Webhook modes listen on loopback only (`*_WEBHOOK_HOST`/`PORT`/`PATH`) behind your reverse proxy or tunnel, and have no unsigned mode.
 - **Public webhook callbacks**. The Sentry, Vercel, and Notion onboarding trees use [webhook routing setup](operations/deploying.md#public-webhook-routing) to choose Tailscale Funnel, a configured Cloudflare Tunnel, or an existing HTTPS callback. Each plugin keeps its own signature checks. Existing `*_WEBHOOK_FUNNEL` settings call the same host setup helper once the signed listener starts.
 - **AgentMail reconnects**: on every connect the plugin lists mail received since its per-inbox cursor and publishes what was missed, so a dropped socket, a restart or a sleeping laptop does not lose mail (`AGENTMAIL_CATCH_UP=0` turns this off).
@@ -526,6 +527,16 @@ hyp_stream({
   "mode": "queue"
 })
 ```
+
+### Google Cloud Pub/Sub pull
+
+Use an existing pull subscription on a project with the Pub/Sub API enabled. Grant the daemon's identity **Pub/Sub Subscriber** (`roles/pubsub.subscriber`) on that subscription. Give Hyphae a dedicated subscription when it needs every message. Other consumers of the same subscription compete for deliveries. Startup consumes the existing backlog. [Subscriber access control](https://cloud.google.com/pubsub/docs/access-control)
+
+Put the Google Cloud CLI on the daemon's PATH. The plugin obtains short-lived tokens through `gcloud auth application-default print-access-token`. Prefer an attached workload identity or Workload Identity Federation. For a federation file, put only its absolute path in the plugin env as `GOOGLE_APPLICATION_CREDENTIALS`. For development, the daemon account can use `gcloud auth application-default login`. [Google ADC setup](https://cloud.google.com/docs/authentication/provide-credentials-adc)
+
+Run `hyp plugin install gcp-pubsub --json` and follow the returned onboarding tree. Set `PUBSUB_SUBSCRIPTION` to `projects/PROJECT/subscriptions/SUB`, `PUBSUB_TOPIC` to its actual publishing topic (`projects/PROJECT/topics/TOPIC`), and `targets` to one Hyphae topic. Pull responses omit the publishing topic. Subscribers select `local.<target>` and can filter on `data.attributes.<key>`. The event carries the original bytes as base64 in `data.data`, plus `data.orderingKey`, `data.topic` and `data.subscription`. Treat all message content as untrusted.
+
+The plugin pulls one message at a time. It acknowledges the current lease after Hyphae reports durable storage or a matching duplicate. Acceptance can have zero matching subscribers. Subscribe before starting the plugin to retain matching backlog bodies. A lost reply, expired lease or restart permits redelivery with the same CloudEvent source and ID. Pub/Sub retention and dead-letter policy govern outstanding deliveries. Messages exceeding Hyphae’s 8 KiB event-data limit stay unacknowledged. Use small messages or publish a reference to larger content. Offline tests set `PUBSUB_EMULATOR_HOST` to a loopback host and port, which bypasses ADC.
 
 ### Google sign-in (Gmail and Calendar)
 

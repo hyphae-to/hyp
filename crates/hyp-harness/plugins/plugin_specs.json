@@ -89,6 +89,15 @@
     ]
   },
   {
+    "id": "gcp-pubsub",
+    "kind": "bridge",
+    "defaultSource": true,
+    "files": [
+      ["gcp-pubsub/index.mjs", false],
+      ["gcp-pubsub/onboarding.json", false]
+    ]
+  },
+  {
     "id": "vercel",
     "kind": "bridge",
     "defaultSource": true,

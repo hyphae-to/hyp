@@ -81,6 +81,7 @@ fn build_rs_pinned_digests_and_tree_hashes_match_sha2_crate_and_crlf_invariance(
         ("sentry", PluginKind::Bridge, 2),
         ("gmail", PluginKind::Bridge, 2),
         ("google-calendar", PluginKind::Bridge, 2),
+        ("gcp-pubsub", PluginKind::Bridge, 2),
         ("vercel", PluginKind::Bridge, 2),
         ("notion", PluginKind::Bridge, 2),
         ("claude-panel", PluginKind::Harness, 4),
@@ -90,7 +91,7 @@ fn build_rs_pinned_digests_and_tree_hashes_match_sha2_crate_and_crlf_invariance(
     ];
 
     assert_eq!(PINNED_PLUGINS.len(), expected_plugins.len());
-    assert_eq!(PINNED_PLUGIN_FILES.len(), 52);
+    assert_eq!(PINNED_PLUGIN_FILES.len(), 54);
     let plugins_dir = repo_root().join("plugins");
 
     for (spec, (exp_id, exp_kind, exp_count)) in PINNED_PLUGINS.iter().zip(expected_plugins.iter())
@@ -592,7 +593,7 @@ fn compiled_hyp_plugin_cli_unified_three_way_update_cache_offline_setup_and_doct
     assert_eq!(list_json["ok"], true);
     assert_eq!(
         list_json["data"]["plugins"].as_array().map(Vec::len),
-        Some(16)
+        Some(17)
     );
     // Event-source plugins advertise their structured onboarding tree; bridges without one do not.
     let listed = list_json["data"]["plugins"].as_array().unwrap();
@@ -608,6 +609,7 @@ fn compiled_hyp_plugin_cli_unified_three_way_update_cache_offline_setup_and_doct
         "sentry",
         "gmail",
         "google-calendar",
+        "gcp-pubsub",
         "vercel",
         "notion",
     ] {
