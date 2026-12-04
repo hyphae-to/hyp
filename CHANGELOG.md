@@ -2,6 +2,34 @@
 
 All notable changes to Hyphae (`hyp`) are documented in this file.
 
+## [0.9.0] - 2026-12-04
+
+### Added
+
+- **Slack inbox and interactive choices.** Inbox items carry sender, role, channel, thread and bounded file metadata. The Socket Mode bridge can relay buttons and static selects from the authenticated bot's messages, and it remembers followed threads across restarts. [#248](https://github.com/hyphae-to/hyp/pull/248) · [#249](https://github.com/hyphae-to/hyp/pull/249) · [#257](https://github.com/hyphae-to/hyp/pull/257) · [#272](https://github.com/hyphae-to/hyp/pull/272)
+- **Slack channel and email feeds.** Use `SLACK_ALLOWLIST_FILE` for named senders and roles. Opt in with `open_channels` to receive all new messages in specified channels and with `email_channel` to receive inbound email. Email always arrives as untrusted input. Set `SLACK_REDACT=1` to scrub recognized credential formats from inbound data. [Slack bridge configuration](docs/plugins.md#slack-sender-and-channel-allowlists) · [#241](https://github.com/hyphae-to/hyp/pull/241) · [#250](https://github.com/hyphae-to/hyp/pull/250) · [#270](https://github.com/hyphae-to/hyp/pull/270)
+- **Harness setup and status.** Setup can use Skillshare to manage supported skills and MCP configuration when installed. Herdr can publish opt-in builder status to Shared KV, and the inspector better follows resumed terminals. [Skillshare setup](docs/reference/skillshare.md) · [#233](https://github.com/hyphae-to/hyp/pull/233) · [#245](https://github.com/hyphae-to/hyp/pull/245) · [#268](https://github.com/hyphae-to/hyp/pull/268)
+
+### Changed
+
+- **Inbox and subscriptions.** Use the `receipt` field to reference inbox items. Large subscription lists can prompt a review in an existing digest, and named subscriptions can be removed by key. Durable subscriptions recover after a daemon restart. [#232](https://github.com/hyphae-to/hyp/pull/232) · [#235](https://github.com/hyphae-to/hyp/pull/235) · [#244](https://github.com/hyphae-to/hyp/pull/244) · [#265](https://github.com/hyphae-to/hyp/pull/265)
+- **Nightly version labels.** Nightlies use sortable UTC timestamps, and version commands report the compiled build label. Nightlies built from 0.9.0 use `0.9.1-nightly.*`, which sorts after stable 0.9.0. [#246](https://github.com/hyphae-to/hyp/pull/246) · [#247](https://github.com/hyphae-to/hyp/pull/247) · [#251](https://github.com/hyphae-to/hyp/pull/251)
+
+### Fixed
+
+- **Wake delivery and session targeting.** Claude Code channel wakes work with ordinary MCP setup. Turn-end hooks handle queued wakes and unread interrupt handoffs, and duplicate external interrupts are coalesced. Herdr and T3 target verified sessions, including after resume. [#234](https://github.com/hyphae-to/hyp/pull/234) · [#237](https://github.com/hyphae-to/hyp/pull/237) · [#240](https://github.com/hyphae-to/hyp/pull/240) · [#252](https://github.com/hyphae-to/hyp/pull/252) · [#255](https://github.com/hyphae-to/hyp/pull/255) · [#264](https://github.com/hyphae-to/hyp/pull/264)
+- **Shared KV and event delivery.** KV updates preserve expiration when TTL is omitted. Remote stream batches flush at the receiver deadline, and Alertmanager handles repeated revisions and retries partial deliveries. [#227](https://github.com/hyphae-to/hyp/pull/227) · [#253](https://github.com/hyphae-to/hyp/pull/253) · [#254](https://github.com/hyphae-to/hyp/pull/254)
+- **Slack replies and reactions.** The bridge uses known inbound timestamps to find the original channel. Use an explicit channel when a timestamp is ambiguous or an unknown reference could target multiple channels. [#272](https://github.com/hyphae-to/hyp/pull/272)
+
+### Security & Hardening
+
+- **Session credentials and routing.** Harness credentials move through private files, session paths receive stricter access checks, and file transfers preserve the addressed recipient through relays. [#262](https://github.com/hyphae-to/hyp/pull/262) · [#266](https://github.com/hyphae-to/hyp/pull/266) · [#267](https://github.com/hyphae-to/hyp/pull/267)
+- **Webhook and topic boundaries.** GitHub webhooks validate repository identity, and native source visibility rules apply to peer lookups and subscriptions. [#242](https://github.com/hyphae-to/hyp/pull/242) · [#243](https://github.com/hyphae-to/hyp/pull/243)
+
+### Upgrade notes
+
+- **SQLite schema 13** records the recipient for addressed file transfers. Hyphae creates a pre-migration backup of existing databases. To roll back to 0.8.0, restore that backup before starting the older binary. [#262](https://github.com/hyphae-to/hyp/pull/262) · [#274](https://github.com/hyphae-to/hyp/pull/274)
+
 ## [0.8.0] - 2026-11-27
 
 ### Changed
