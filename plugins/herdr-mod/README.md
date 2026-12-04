@@ -12,10 +12,13 @@ Native GPUI pane header status pills and expandable thread inspector for [Herdr]
 
 Press `5` in the inspector to browse KV namespaces and keys. Select a key to request its preview, then select **Copy** to copy the displayed text.
 
+When a shell is viewing an enrolled terminal through `hc attach <terminal-id>`, the inspector shows that session with a `via <terminal-id>` badge. Use the directly enrolled terminal for session controls. The inspector follows explicit terminal IDs on the same Herdr core, including nested attachments.
+
 ## Snapshot Architecture
 
 - **Local panes:** Watches `~/.config/hyphae/ui/` (or `<stateDir>/ui` from `node.json`, with `~/.config/hyphae/state/ui` fallback) using Herdr's native `watchFolder` + `readTextFile("state.json")` — immediate watch updates plus a snapshot reread on the existing 10-second timer to recover missed events; zero subprocess spawns.
 - **Remote SSH spaces (`maple-relay/t4g`):** Deduplicates in-flight and cached fetches across all panes on the same remote host through `shared("hyphae.remoteInFlight")` + `shared("hyphae.remoteCache")` and runs `exec("hyp", ["inspect", "--all", "--json"], { on: machine })` with exponential backoff.
+- **Attached views:** The inspector checks `hc get --json` on the shell's own core using its existing refresh timer. It confirms the foreground client's socket peer with `ss` on Linux or `lsof` on macOS and retains only terminal IDs and creation timestamps. A direct session takes precedence.
 - **Strict metadata boundary:** Neither `ui/state.json` nor the Herdr mods ever read or render message bodies, CloudEvent `data`, wakeup `note`s, quarantined payloads, or secrets. Quarantined alerts direct you to `hyp gate review` in your terminal.
 
 ## Install

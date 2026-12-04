@@ -30,6 +30,7 @@ import {
   stripControlChars,
   withAlpha,
 } from "../mods/hyphae-pane/shared-client.js";
+import { createAttachedView } from "../mods/hyphae-panel/attached-view.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MOD_ROOT = path.resolve(__dirname, "..");
@@ -227,6 +228,155 @@ for (const surface of ["hyphae-pane", "hyphae-panel"]) {
   });
 }
 
+function attachedViewFixture({ darwin = false } = {}) {
+  const terms = new Map();
+  const processes = new Map();
+  const coreOwners = new Map();
+  const corePid = 900;
+  const tasks = [];
+  const lookups = [];
+  const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
+  const addTerminal = (address, created_ms) => {
+    terms.set(address, { address, state: "live", created_ms });
+  };
+  const attach = (address, ...args) => {
+    processes.set(address, { pid: terms.get(address).created_ms, name: "hc", argv: ["/bin/hc", "attach", ...args] });
+  };
+  const host = {
+    terminals: () => [...terms.values()],
+    async exec(command, args, { on }) {
+      if (command === "hc" && args[0] === "server") {
+        assert.deepEqual(args, ["server", "status", "--json"]);
+        return { code: 0, stdout: JSON.stringify({ pid: corePid }) };
+      }
+      if (command === "ss" || command === "lsof") {
+        if (command === "ss" && darwin) throw new Error("ss is unavailable");
+        const connections = [...processes].filter(([address, process]) =>
+          (on ? address.startsWith(`${on}/`) : !address.includes("/")) && process.pid);
+        const stdout = connections.flatMap(([address, { pid }]) => {
+          const owner = coreOwners.get(address) ?? corePid;
+          const clientSocket = pid * 10;
+          const coreSocket = clientSocket + 1;
+          if (command === "lsof") {
+            const client = `0x${clientSocket.toString(16)}`;
+            const core = `0x${coreSocket.toString(16)}`;
+            return [
+              `p${pid}\0\nf3\0d${client}\0n->${core}\0\nf4\0d${client}\0n->${core}\0`,
+              `p${owner}\0\nf5\0d${core}\0n/test/socket\0`,
+            ];
+          }
+          return [
+            `u_str 0 0 * ${clientSocket} * ${coreSocket} users:(("hc",pid=${pid},fd=3))`,
+            `u_str 0 0 /test/socket ${coreSocket} * ${clientSocket} users:(("herdr-core",pid=${owner},fd=4))`,
+          ];
+        }).join("\n");
+        return { code: 0, stdout };
+      }
+      assert.equal(command, "hc");
+      assert.deepEqual(args.slice(0, 2), ["get", "--json"]);
+      const tid = args[2];
+      const address = on ? `${on}/${tid}` : tid;
+      lookups.push(address);
+      return { code: 0, stdout: JSON.stringify({
+        ...terms.get(address), address: tid, foreground: await processes.get(address),
+      }) };
+    },
+  };
+  return { terms, processes, coreOwners, lookups, tasks, cx, addTerminal, attach, view: createAttachedView(host) };
+}
+
+test("attached views follow one enrolled session across detach and retarget on the correct machine", async (t) => {
+  const { view, cx, terms, processes, coreOwners, addTerminal, attach, lookups, tasks } = attachedViewFixture();
+  const native = { sessionId: "claude:ops", enrolled: true, handle: "ops",
+    herdrTerminals: [{ terminalId: "t1cq", createdMs: 300 }], herdrTerminalId: "t-old" };
+  const legacy = { sessionId: "claude:legacy", enrolled: true, herdrTerminalId: "t2", herdrCreatedMs: 400 };
+  const snapshot = { sessions: [native, legacy] };
+  const a = "remote-user/t1hk";
+  const b = "remote-user/t1kd";
+  const inner = "remote-user/t1cq";
+  addTerminal(a, 100);
+  addTerminal(b, 200);
+  addTerminal(inner, 300);
+  addTerminal("remote-user/t2", 400);
+  addTerminal("t1cq", 300);
+  addTerminal("other-user/t1cq", 300);
+  attach(a, "t1cq");
+  attach(b, "--observe", "t1cq", "--history", "10");
+
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const refresh = async (address) => {
+    view.refresh(address, snapshot, cx);
+    await Promise.all(tasks.splice(0));
+    return view.resolve(address, snapshot);
+  };
+  assert.deepEqual(await refresh(a), { via: inner, entry: native });
+  assert.deepEqual(await refresh(b), { via: inner, entry: native });
+  assert.equal(native.herdrTerminalId, "t-old", "wake target is preserved");
+  assert.equal(native.enrolled, true);
+  assert.deepEqual(lookups, [a, b]);
+
+  coreOwners.set(b, 901);
+  now += 10_000;
+  assert.equal(await refresh(b), null, "a client connected to another core cannot borrow the same bare ID");
+  coreOwners.delete(b);
+
+  processes.delete(b);
+  terms.get(b).title = "hc attach t1cq";
+  terms.get(b).argv = ["hc", "attach", "t1cq"];
+  now += 10_000;
+  assert.equal(await refresh(b), null, "detach clears the view despite matching title and launch command");
+  attach(b, "t2");
+  now += 10_000;
+  assert.deepEqual(await refresh(b), { via: "remote-user/t2", entry: legacy });
+  terms.get("remote-user/t2").created_ms += 1;
+  assert.equal(view.resolve(b, snapshot), null, "a recycled target immediately invalidates the association");
+  now += 10_000;
+  assert.equal(await refresh(b), null, "the stale legacy binding does not follow the recycled terminal");
+
+  attach(b, "other-user/t1cq");
+  now += 10_000;
+  assert.equal(await refresh(b), null, "a machine-qualified target on the remote core is not an app alias");
+  attach(b, "t1cq");
+  terms.delete(inner);
+  now += 10_000;
+  assert.equal(await refresh(b), null, "other cores' live terminals with the same ID and timestamp cannot stand in");
+});
+
+test("nested attachments require exact, unique live pins and discard superseded probes", async () => {
+  const { view, cx, addTerminal, attach, processes, coreOwners, tasks } = attachedViewFixture({ darwin: true });
+  const session = { sessionId: "claude:inner", enrolled: true, herdrTerminalId: "t3", herdrCreatedMs: 300 };
+  const snapshot = { sessions: [session] };
+  addTerminal("t1", 100);
+  addTerminal("t2", 200);
+  addTerminal("t3", 300);
+  attach("t1", "t2");
+  attach("t2", "t3");
+  processes.get("t1").argv.splice(1, 0, "--json");
+  const refresh = async (data = snapshot) => {
+    view.refresh("t1", data, cx, true);
+    await Promise.all(tasks.splice(0));
+    return view.resolve("t1", data);
+  };
+  assert.deepEqual(await refresh(), { via: "t3", entry: session });
+  coreOwners.set("t2", 901);
+  assert.equal(await refresh(), null, "a nested link to a different core fails on Darwin too");
+  coreOwners.delete("t2");
+  assert.equal(await refresh({ sessions: [session, { ...session, sessionId: "claude:duplicate" }] }), null);
+  assert.equal(await refresh({ sessions: [{ ...session, herdrCreatedMs: undefined }] }), null);
+  assert.equal(await refresh({ sessions: [{ ...session, herdrTerminals: [] }] }), null);
+  attach("t2", "t1");
+  assert.equal(await refresh(), null, "a cycle has no attached session");
+
+  const pending = Promise.withResolvers();
+  processes.set("t1", pending.promise);
+  view.refresh("t1", snapshot, cx, true);
+  view.refresh("t3", snapshot, cx, true);
+  pending.resolve({ pid: 123, name: "hc", argv: ["hc", "attach", "t3"] });
+  await Promise.all(tasks);
+  assert.equal(view.resolve("t1", snapshot), null, "a late reply cannot restore the old selection");
+});
+
 test("panel selection cannot bypass terminal incarnation or native-session ambiguity checks", async () => {
   const hooks = moduleApi.registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -272,11 +422,12 @@ test("panel selection cannot bypass terminal incarnation or native-session ambig
     panel.client.resolveTerminal = () => ({ machine: "remote-host", address: "remote-host/t1", rawTid: "t1", entry, snapshot });
     assert.equal(panel.resolveTarget().sessionId, entry.sessionId);
     panel.client.refreshNow = async () => {};
-    for (const [action, payload] of [
+    const actions = [
       ["focus", { enabled: true }], ["mute", { pattern: "*" }],
       ["unmute", { pattern: "*" }], ["rule", { target: "bob/rev", delivery: "notify" }],
       ["unsubscribe", { id: "sub_01" }], ["leave", { channel: "#ops" }],
-    ]) {
+    ];
+    for (const [action, payload] of actions) {
       panel.runAction(action, payload, "Done", cx);
       await tasks.at(-1);
       const [command, args, opts] = calls.at(-1);
@@ -286,6 +437,24 @@ test("panel selection cannot bypass terminal incarnation or native-session ambig
       assert.equal(opts.on, "remote-host", "native session selectors stay scoped to the selected machine");
       assert.equal(panel.statusError, null);
     }
+
+    const fixture = attachedViewFixture();
+    fixture.addTerminal("remote-host/t1", 2000);
+    fixture.addTerminal("remote-host/t2", 1000);
+    fixture.attach("remote-host/t1", "t2");
+    snapshot.sessions.push({ sessionId: "claude:mirrored", enrolled: true, herdrTerminalId: "t2", herdrCreatedMs: 1000 });
+    panel.attachedView = fixture.view;
+    fixture.view.refresh("remote-host/t1", snapshot, fixture.cx);
+    await Promise.all(fixture.tasks);
+    panel.overrideSessionId = null;
+    assert.equal(panel.resolveTarget().sessionId, entry.sessionId, "direct enrollment takes precedence");
+    panel.client.resolveTerminal = () => ({ machine: "remote-host", address: "remote-host/t1", rawTid: "t1", entry: null, snapshot });
+    assert.equal(panel.resolveTarget().sessionId, "claude:mirrored");
+    assert.equal(panel.resolveTarget().via, "remote-host/t2");
+    for (const [action, payload] of actions) panel.runAction(action, payload, "Done", cx);
+    assert.equal(calls.length, actions.length, "no mirrored action reaches the exec boundary");
+    panel.overrideSessionId = "claude:stale";
+    assert.equal(panel.resolveTarget().sessionId, null, "a stale session pin cannot select a mirrored session");
   } finally {
     hooks.deregister();
   }
@@ -985,6 +1154,15 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
     assert.equal(headerClose(), null, "hidden legacy dock has no close affordance");
     panelView.closePanel();
     assert.deepEqual(calls.run, []);
+
+    const attached = { via: "remote-user/t1cq", entry: { handle: "ops" } };
+    const header = panelView.renderHeader(theme, attached, {});
+    const labels = (el) => typeof el === "string" ? [el]
+      : (Array.isArray(el.nodes) ? el.nodes : el.children).flatMap(labels);
+    assert.ok(labels(header).includes("@ops"));
+    assert.ok(labels(header).includes("via t1cq"));
+    assert.equal(findElement(panelView.renderQuickControls(theme, attached), "hyphae-btn-focus"), null);
+    assert.ok(findElement(panelView.renderQuickControls(theme, { entry: attached.entry }), "hyphae-btn-focus"));
 
     // A dedicated column may itself host the shared panel-body stack.
     // Only that actual host stack should be selected/registered.
