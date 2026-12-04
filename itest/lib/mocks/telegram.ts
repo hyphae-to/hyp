@@ -215,6 +215,7 @@ export class TelegramMockServer {
     firstName?: string;
     lastName?: string;
     chatType?: string;
+    messageThreadId?: number;
     messageId?: number;
     updateId?: number;
     edited?: boolean;
@@ -224,6 +225,9 @@ export class TelegramMockServer {
     const messageId = opts.messageId ?? updateId;
     const msg = {
       message_id: messageId,
+      ...(opts.messageThreadId === undefined ? {} : {
+        message_thread_id: opts.messageThreadId, is_topic_message: true,
+      }),
       date: Math.floor(Date.now() / 1000),
       chat: { id: opts.chatId, type: opts.chatType ?? "private" },
       from: {

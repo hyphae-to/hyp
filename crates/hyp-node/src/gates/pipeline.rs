@@ -24,7 +24,9 @@ use hyp_store::{
     GateAuditEntry, GateAuditInput, GateAuditQuery, GateDecision as StoreGateDecision,
     GateDirection, GateState, MailboxEntry, MailboxInsert, MailboxPutResult, MuteRuleInput, NodeDb,
 };
+use serde_json::json;
 
+use crate::delivery::bridge_metadata::decode_telegram_envelope;
 use crate::delivery::{DeliveryUrgency, urgency_cap_gate_reason};
 use crate::gates::plugins::{FilterPlugin, build_filter_plugin};
 use crate::gates::policy::{
@@ -354,8 +356,21 @@ impl SecurityGatePipeline {
         ctx: &InboundContext,
         now_ms: i64,
     ) -> Result<InboundEvaluation, GateError> {
-        let payload_text = ctx.payload_text();
-        let payload_sha256 = sha256_hex(payload_text.as_bytes());
+        let mailbox_text = ctx.payload_text();
+        // Keep private reply coordinates in the mailbox. Screen the same message text
+        // as before, including when a held mailbox entry is screened again.
+        let ctx = if let Some((text, _)) =
+            decode_telegram_envelope(ctx.kind, &ctx.origin_node, &ctx.sender, &mailbox_text)
+        {
+            let mut projected = ctx.clone();
+            projected.event.data = Some(json!({ "text": text }));
+            projected.rendered_text = Some(text);
+            Cow::Owned(projected)
+        } else {
+            Cow::Borrowed(ctx)
+        };
+        let ctx = ctx.as_ref();
+        let payload_sha256 = sha256_hex(mailbox_text.as_bytes());
         let traceparent = ctx.traceparent();
         let audit = |stage, decision, traceparent| {
             inbound_audit(ctx, stage, decision, &payload_sha256, traceparent)
@@ -374,7 +389,7 @@ impl SecurityGatePipeline {
             let (receipt, duplicate) = self.quarantine_or_store(
                 existing_receipt,
                 ctx,
-                &payload_text,
+                &mailbox_text,
                 &reason,
                 traceparent.clone(),
                 now_ms,
@@ -476,7 +491,7 @@ impl SecurityGatePipeline {
                 let (receipt, duplicate) = self.quarantine_or_store(
                     existing_receipt,
                     ctx,
-                    &payload_text,
+                    &mailbox_text,
                     &reason,
                     traceparent.clone(),
                     now_ms,
@@ -529,7 +544,7 @@ impl SecurityGatePipeline {
             let (receipt, duplicate) = self.approve_existing_or_store_pending(
                 existing_receipt,
                 ctx,
-                &payload_text,
+                &mailbox_text,
                 stage1_cap,
                 traceparent.clone(),
                 now_ms,
@@ -615,7 +630,7 @@ impl SecurityGatePipeline {
             if let Some(short_circuit) = self.handle_filter_outcome(
                 existing_receipt,
                 ctx,
-                &payload_text,
+                &mailbox_text,
                 &payload_sha256,
                 traceparent.clone(),
                 &stage_label,
@@ -634,7 +649,7 @@ impl SecurityGatePipeline {
         self.finalize_allowed(
             existing_receipt,
             ctx,
-            &payload_text,
+            &mailbox_text,
             &payload_sha256,
             traceparent,
             &last_stage,

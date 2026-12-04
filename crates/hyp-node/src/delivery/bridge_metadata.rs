@@ -1,8 +1,66 @@
 //! Versioned, bounded bridge mailbox envelope. Only projected provider fields cross into
 //! the structured inbox; the original CloudEvent and private download URLs are never stored here.
+use hyp_store::{MailboxEntry, MailboxKind};
 use serde_json::{Map, Value, json};
 
 const FORMAT: &str = "hyphae.bridge.v1";
+const TELEGRAM_FORMAT: &str = "hyphae.telegram.v1";
+const MAX_TELEGRAM_ID: u64 = 9_007_199_254_740_991;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct TelegramReplyOrigin {
+    pub chat_id: i64,
+    pub message_id: u64,
+    pub message_thread_id: Option<u64>,
+}
+
+impl TelegramReplyOrigin {
+    fn is_valid(&self) -> bool {
+        let valid_id = |id| (1..=MAX_TELEGRAM_ID).contains(&id);
+        valid_id(self.chat_id.unsigned_abs())
+            && valid_id(self.message_id)
+            && self.message_thread_id.is_none_or(valid_id)
+    }
+}
+
+/// Store only routing coordinates from the version of the plugin that emits topic IDs.
+pub fn encode_telegram_bridge_body(text: &str, data: &Value) -> Option<String> {
+    data.get("message_thread_id")?;
+    let origin: TelegramReplyOrigin = serde_json::from_value(data.clone()).ok()?;
+    if !origin.is_valid()
+        || (data["is_topic_message"] == true && origin.message_thread_id.is_none())
+    {
+        return None;
+    }
+    Some(json!({ "format": TELEGRAM_FORMAT, "text": text, "origin": origin }).to_string())
+}
+
+pub fn decode_telegram_bridge_body(entry: &MailboxEntry) -> Option<(String, TelegramReplyOrigin)> {
+    decode_telegram_envelope(entry.kind, &entry.origin_node, &entry.source, &entry.text)
+}
+
+pub(crate) fn decode_telegram_envelope(
+    kind: MailboxKind,
+    origin_node: &str,
+    source: &str,
+    raw: &str,
+) -> Option<(String, TelegramReplyOrigin)> {
+    if kind != MailboxKind::Plugin
+        || origin_node != "bridge:telegram"
+        || !source.starts_with("telegram:")
+    {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(raw).ok()?;
+    if value["format"] != TELEGRAM_FORMAT {
+        return None;
+    }
+    let origin: TelegramReplyOrigin = serde_json::from_value(value["origin"].take()).ok()?;
+    if !origin.is_valid() {
+        return None;
+    }
+    Some((value["text"].as_str()?.to_owned(), origin))
+}
 
 fn string_field(out: &mut Map<String, Value>, data: &Map<String, Value>, key: &str, limit: usize) {
     if let Some(value) = data.get(key).and_then(Value::as_str) {
