@@ -6,6 +6,14 @@ const MAX_HOPS = 4;
 const TERMINAL_ID = /^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$/;
 const HC_BINARY = /^(?:hc|herdr-core)(?:\.exe)?$/;
 
+// Herdr mods have a bounded JS execution budget. Filter busy hosts' socket
+// tables before returning them to the mod. Capture ss's exit status separately
+// so a missing or failed ss still falls back to lsof.
+const FILTER_UNIX_SOCKETS = `
+  sockets=$(ss -H -O -x -n -p state established) || exit $?
+  printf '%s\\n' "$sockets" | awk -v pids="$1" '$0 ~ (",pid=(" pids "),fd=")'
+`;
+
 function livePin(address, terminals) {
   const matches = terminals.filter((term) => term?.address === address);
   const [term] = matches;
@@ -112,12 +120,13 @@ async function connectedToCore(host, machine, clients) {
   // A bare ID in argv alone cannot distinguish another core selected by
   // HC_SOCKET or HC_SESSION. Compare live Unix socket endpoints to the PID of
   // the core we queried. A platform that cannot report peers yields no match.
-  const ss = await host.exec("ss", ["-H", "-O", "-x", "-n", "-p", "state", "established"], options).catch(() => null);
+  const pids = [corePid, ...clients];
+  const ss = await host.exec("sh", ["-c", FILTER_UNIX_SOCKETS, "hyphae-attachment", pids.join("|")], options).catch(() => null);
   let sockets;
   if (ss?.code === 0) {
     sockets = unixSocketPeers(ss.stdout);
   } else {
-    const lsof = await host.exec("lsof", ["-nP", "-a", "-p", [corePid, ...clients].join(","), "-U", "-F0pfdn"], options);
+    const lsof = await host.exec("lsof", ["-nP", "-a", "-p", pids.join(","), "-U", "-F0pfdn"], options);
     if (lsof.code !== 0) return false;
     sockets = darwinSocketPeers(lsof.stdout);
   }

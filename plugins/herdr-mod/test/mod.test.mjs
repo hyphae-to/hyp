@@ -31,6 +31,7 @@ import {
   withAlpha,
 } from "../mods/hyphae-pane/shared-client.js";
 import { createAttachedView } from "../mods/hyphae-panel/attached-view.js";
+import { createHyphaeClient as createInspectorClient } from "../mods/hyphae-panel/shared-client.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MOD_ROOT = path.resolve(__dirname, "..");
@@ -228,7 +229,9 @@ for (const surface of ["hyphae-pane", "hyphae-panel"]) {
   });
 }
 
-function attachedViewFixture({ darwin = false, signedInodes = false, socketPath = "/test/socket" } = {}) {
+function attachedViewFixture({
+  darwin = false, signedInodes = false, socketPath = "/test/socket", runSocketFilter,
+} = {}) {
   const terms = new Map();
   const processes = new Map();
   const coreOwners = new Map();
@@ -249,8 +252,8 @@ function attachedViewFixture({ darwin = false, signedInodes = false, socketPath 
         assert.deepEqual(args, ["server", "status", "--json"]);
         return { code: 0, stdout: JSON.stringify({ pid: corePid }) };
       }
-      if (command === "ss" || command === "lsof") {
-        if (command === "ss" && darwin) throw new Error("ss is unavailable");
+      if (command === "sh" || command === "lsof") {
+        if (command === "sh" && darwin) return { code: 127 };
         const connections = [...processes].filter(([address, process]) =>
           (on ? address.startsWith(`${on}/`) : !address.includes("/")) && process.pid);
         const stdout = connections.flatMap(([address, { pid }]) => {
@@ -271,7 +274,7 @@ function attachedViewFixture({ darwin = false, signedInodes = false, socketPath 
             `u_str 0 0 ${socketPath} ${coreSocket} * ${clientSocket} users:(("herdr-core",pid=${owner},fd=4))`,
           ];
         }).join("\n");
-        return { code: 0, stdout };
+        return command === "sh" && runSocketFilter ? runSocketFilter(args, stdout) : { code: 0, stdout };
       }
       assert.equal(command, "hc");
       assert.deepEqual(args.slice(0, 2), ["get", "--json"]);
@@ -356,6 +359,92 @@ test("Linux attachment accepts signed inode output and a socket path containing 
   view.refresh("t1", snapshot, cx);
   await Promise.all(tasks);
   assert.deepEqual(view.resolve("t1", snapshot), { via: "t2", entry: session });
+});
+
+test("Linux attachment limits a busy host's socket table before parsing in the mod", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphae-attachment-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "ss"), "#!/bin/sh\n/bin/cat \"$HYP_TEST_SOCKET_TABLE\"\n", { mode: 0o700 });
+  const table = path.join(dir, "sockets");
+  const irrelevant = 'u_str 0 0 * 10000 * 10001 users:(("other",pid=9000,fd=3))\n';
+  let shellResult;
+  let relevantRows;
+  const { view, cx, addTerminal, attach, tasks } = attachedViewFixture({
+    runSocketFilter(args, stdout) {
+      relevantRows = stdout;
+      fs.writeFileSync(table, irrelevant.repeat(20_000) + stdout);
+      shellResult = spawnSync("sh", args, {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${dir}${path.delimiter}${process.env.PATH}`,
+          HYP_TEST_SOCKET_TABLE: table,
+        },
+      });
+      return { code: shellResult.status, stdout: shellResult.stdout };
+    },
+  });
+  const session = { sessionId: "claude:fixture", enrolled: true, herdrTerminalId: "t2", herdrCreatedMs: 200 };
+  const snapshot = { sessions: [session] };
+  addTerminal("t1", 100);
+  addTerminal("t2", 200);
+  attach("t1", "t2");
+  view.refresh("t1", snapshot, cx);
+  await Promise.all(tasks);
+  assert.equal(shellResult?.status, 0);
+  assert.equal(shellResult.stdout.trimEnd(), relevantRows);
+  assert.deepEqual(view.resolve("t1", snapshot), { via: "t2", entry: session });
+});
+
+test("the remote inspector keeps all candidates for live terminal IDs", {
+  skip: process.platform === "win32" || spawnSync("jq", ["--version"]).status !== 0,
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphae-inspector-snapshot-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "hyp"), "#!/bin/sh\n/bin/cat \"$HYP_TEST_SNAPSHOT\"\n", { mode: 0o700 });
+  const snapshotFile = path.join(dir, "snapshot");
+  const native = { sessionId: "native", enrolled: true, herdrTerminals: [{ terminalId: "remote/t2", createdMs: 200 }] };
+  const competing = { sessionId: "competing", herdrTerminals: [{ terminalId: "t2", createdMs: 200 }] };
+  const legacy = { sessionId: "legacy", herdrTerminalId: " t3 ", herdrCreatedMs: 300 };
+  const unrelated = { sessionId: "unrelated", herdrTerminalId: "t4" };
+  fs.writeFileSync(snapshotFile, JSON.stringify({
+    ok: true, data: { sessions: [native, competing, legacy, unrelated], byHerdrTerminal: { t3: "legacy" } },
+  }));
+  const tasks = [];
+  const scopes = [];
+  const store = new Map();
+  const terms = [{ address: "remote/t2", state: "live", created_ms: 200 }, { address: "other/t4", state: "live" }];
+  const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
+  const client = createInspectorClient({
+    shared: (key) => store.get(key),
+    setShared: (key, value) => store.set(key, value),
+    terminals: () => terms,
+    exec: async (command, args) => {
+      scopes.push(JSON.parse(args.at(-1)));
+      const { status, stdout, stderr } = spawnSync(command, args, {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${dir}${path.delimiter}${process.env.PATH}`,
+          HYP_TEST_SNAPSHOT: snapshotFile,
+        },
+      });
+      return { code: status, stdout, stderr };
+    },
+  }, { compactRemote: true });
+  t.after(() => client.dispose());
+  client.ensureRemoteFresh("remote", cx);
+  await Promise.all(tasks.splice(0));
+  assert.deepEqual(client.getSnapshot("remote").sessions, [native, competing]);
+  assert.equal(client.resolveTerminal("remote/t2").entry, null, "an ambiguous native binding remains ambiguous");
+
+  terms.push({ address: "remote/t3", state: "live", created_ms: 300 });
+  client.ensureRemoteFresh("remote", cx);
+  await Promise.all(tasks.splice(0));
+  assert.deepEqual(scopes, [{ t2: true }, { t2: true, t3: true }]);
+  assert.deepEqual(client.resolveTerminal("remote/t3").entry, legacy);
 });
 
 test("nested attachments require exact, unique live pins and discard superseded probes", async () => {

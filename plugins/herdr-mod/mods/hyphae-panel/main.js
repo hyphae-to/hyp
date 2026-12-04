@@ -120,7 +120,7 @@ export default class HyphaePanel extends View {
       shared,
       setShared,
       terminals,
-    });
+    }, { compactRemote: true });
     this.attachedView = createAttachedView({ terminals, exec });
 
     if (checking()) return;
