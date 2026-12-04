@@ -228,7 +228,7 @@ for (const surface of ["hyphae-pane", "hyphae-panel"]) {
   });
 }
 
-function attachedViewFixture({ darwin = false } = {}) {
+function attachedViewFixture({ darwin = false, signedInodes = false, socketPath = "/test/socket" } = {}) {
   const terms = new Map();
   const processes = new Map();
   const coreOwners = new Map();
@@ -255,8 +255,9 @@ function attachedViewFixture({ darwin = false } = {}) {
           (on ? address.startsWith(`${on}/`) : !address.includes("/")) && process.pid);
         const stdout = connections.flatMap(([address, { pid }]) => {
           const owner = coreOwners.get(address) ?? corePid;
-          const clientSocket = pid * 10;
-          const coreSocket = clientSocket + 1;
+          const direction = signedInodes ? -1 : 1;
+          const clientSocket = direction * pid * 10;
+          const coreSocket = clientSocket + direction;
           if (command === "lsof") {
             const client = `0x${clientSocket.toString(16)}`;
             const core = `0x${coreSocket.toString(16)}`;
@@ -267,7 +268,7 @@ function attachedViewFixture({ darwin = false } = {}) {
           }
           return [
             `u_str 0 0 * ${clientSocket} * ${coreSocket} users:(("hc",pid=${pid},fd=3))`,
-            `u_str 0 0 /test/socket ${coreSocket} * ${clientSocket} users:(("herdr-core",pid=${owner},fd=4))`,
+            `u_str 0 0 ${socketPath} ${coreSocket} * ${clientSocket} users:(("herdr-core",pid=${owner},fd=4))`,
           ];
         }).join("\n");
         return { code: 0, stdout };
@@ -341,6 +342,20 @@ test("attached views follow one enrolled session across detach and retarget on t
   terms.delete(inner);
   now += 10_000;
   assert.equal(await refresh(b), null, "other cores' live terminals with the same ID and timestamp cannot stand in");
+});
+
+test("Linux attachment accepts signed inode output and a socket path containing spaces and numbers", async () => {
+  const { view, cx, addTerminal, attach, tasks } = attachedViewFixture({
+    signedInodes: true, socketPath: "/test/build 123 socket/core.sock",
+  });
+  const session = { sessionId: "claude:fixture", enrolled: true, herdrTerminalId: "t2", herdrCreatedMs: 200 };
+  const snapshot = { sessions: [session] };
+  addTerminal("t1", 100);
+  addTerminal("t2", 200);
+  attach("t1", "--", "t2");
+  view.refresh("t1", snapshot, cx);
+  await Promise.all(tasks);
+  assert.deepEqual(view.resolve("t1", snapshot), { via: "t2", entry: session });
 });
 
 test("nested attachments require exact, unique live pins and discard superseded probes", async () => {

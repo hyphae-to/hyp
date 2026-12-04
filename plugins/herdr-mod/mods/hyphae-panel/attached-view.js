@@ -47,6 +47,10 @@ function explicitAttachTarget(foreground) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (typeof arg !== "string") return null;
+    if (arg === "--") {
+      const id = args[i + 1];
+      return !target && i === args.length - 2 && typeof id === "string" && TERMINAL_ID.test(id) ? id : null;
+    }
     if (arg === "--observe" || arg === "--json" || /^--history=[0-9]+$/.test(arg)) continue;
     if (arg === "--history" && typeof args[i + 1] === "string" && /^[0-9]+$/.test(args[i + 1])) {
       i++;
@@ -62,9 +66,16 @@ function unixSocketPeers(stdout) {
   return stdout.split("\n").flatMap((line) => {
     // ss -H -O -x -n -p state established: Unix stream, queues, local
     // address/inode, peer address/inode, and the processes holding the fd.
-    const match = /^u_str\s+\d+\s+\d+\s+.+?\s+(\d+)\s+.+?\s+(\d+)\s+users:(.+)$/.exec(line.trim());
-    if (!match) return [];
-    const [, id, peer, users] = match;
+    const row = /^u_str\s+\d+\s+\d+\s+(.+)\s+users:(.+)$/.exec(line.trim());
+    if (!row) return [];
+    const [, addresses, users] = row;
+    // The attach client is unnamed (*). Anchor to it on either end so a
+    // named server socket may contain spaces and numbers. Older ss prints
+    // the kernel's unsigned inode using signed decimal notation.
+    const endpoints = /^\*\s+(-?\d+)\s+.+\s+(-?\d+)$/.exec(addresses.trimEnd()) ??
+      /^.+\s+(-?\d+)\s+\*\s+(-?\d+)$/.exec(addresses.trimEnd());
+    if (!endpoints) return [];
+    const [, id, peer] = endpoints;
     const pids = [...users.matchAll(/,pid=(\d+),fd=\d+\)/g)].map((pid) => Number(pid[1]));
     return [{ id, peer, pids }];
   });
