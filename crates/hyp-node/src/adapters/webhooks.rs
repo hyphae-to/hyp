@@ -133,6 +133,14 @@ struct GitHubData {
     run_id: Option<i64>,
     run_attempt: Option<i64>,
     workflow_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_status_id: Option<i64>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    deployment_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment: Option<String>,
 }
 
 fn github_published_actions(event: &str) -> Option<Option<&'static [&'static str]>> {
@@ -161,6 +169,7 @@ fn github_published_actions(event: &str) -> Option<Option<&'static [&'static str
         "issue_comment" => Some(Some(&["created"])),
         "workflow_run" => Some(Some(&["completed"])),
         "check_run" => Some(Some(&["created", "completed", "rerequested"])),
+        "deployment" | "deployment_status" => Some(Some(&["created"])),
         "release" => Some(Some(&[
             "published",
             "created",
@@ -571,6 +580,51 @@ pub fn normalize_github_webhook(
             }
             data.run_id = get_i64(check_run, "id");
             data.run_id.map(|id| format!("actions/runs/{id}"))
+        }
+        "deployment" | "deployment_status" => {
+            let deployment = payload.get("deployment");
+            let Some(id) = get_i64(deployment, "id").filter(|id| *id > 0) else {
+                return GitHubNormalizeOutcome::Ignore("invalid_deployment".into());
+            };
+            let status = payload.get("deployment_status");
+            // The body signature does not cover X-GitHub-Event. Require the matching body shape.
+            match (event_name, status) {
+                ("deployment_status", Some(status)) => {
+                    let Some(status_id) = get_i64(Some(status), "id").filter(|id| *id > 0) else {
+                        return GitHubNormalizeOutcome::Ignore("invalid_deployment_status".into());
+                    };
+                    data.deployment_status_id = Some(status_id);
+                    data.state = get_str(Some(status), "state").filter(|state| {
+                        matches!(
+                            state.as_str(),
+                            "error"
+                                | "failure"
+                                | "inactive"
+                                | "in_progress"
+                                | "pending"
+                                | "queued"
+                                | "success"
+                                | "waiting"
+                        )
+                    });
+                }
+                ("deployment", None) => {}
+                _ => return GitHubNormalizeOutcome::Ignore("invalid_deployment_status".into()),
+            }
+            data.deployment_id = Some(id);
+            data.deployment_ref =
+                get_str(deployment, "ref").map(|git_ref| cut_chars(&git_ref, MAX_ATTRIBUTE_CHARS));
+            data.head_sha = get_str(deployment, "sha")
+                .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+            data.environment = get_str(status, "environment")
+                .filter(|name| !name.is_empty())
+                .or_else(|| get_str(deployment, "environment"))
+                .map(|name| cut_chars(&name, MAX_ATTRIBUTE_CHARS));
+            data.run_id = get_i64(payload.get("workflow_run"), "id").filter(|id| *id > 0);
+            data.author = data
+                .author
+                .filter(|login| login.len() <= MAX_ATTRIBUTE_CHARS);
+            Some(format!("deployments/{id}"))
         }
         "release" => {
             let release = obj_get(Some(payload), "release");
