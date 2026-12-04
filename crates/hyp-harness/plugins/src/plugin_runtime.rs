@@ -215,7 +215,7 @@ impl NodeAdapterHost for NodePluginHost {
                         ),
                     });
                 };
-                let rendered = store_bridge_cloudevent(&event);
+                let rendered = store_bridge_cloudevent(&self.plugin_id, &event);
                 let delivered = daemon
                     .deliver_bridge_inbound(&self.plugin_id, to, &event.id, &rendered)
                     .await
@@ -303,7 +303,7 @@ impl NodeAdapterHost for NodePluginHost {
             }
             if !res.deduplicated && self.kind == AdapterKind::Bridge {
                 if let Some(daemon) = self.daemon.as_ref().and_then(Weak::upgrade) {
-                    let rendered = store_bridge_cloudevent(&event);
+                    let rendered = store_bridge_cloudevent(&self.plugin_id, &event);
                     if let Ok(delivered) = daemon
                         .deliver_bridge_inbound(&self.plugin_id, to, &event.id, &rendered)
                         .await
@@ -397,9 +397,23 @@ impl BridgePoster for SupervisorBridgePoster {
     }
 }
 
-/// Slack mailbox rows retain only a bounded projection beside the existing rendered body.
-fn store_bridge_cloudevent(event: &ProtoCloudEvent) -> String {
+/// Store a bounded provider projection alongside the rendered body for local delivery.
+fn store_bridge_cloudevent(plugin: &str, event: &ProtoCloudEvent) -> String {
     let text = render_bridge_cloudevent(event);
+    if plugin == "telegram"
+        && matches!(
+            event.event_type.as_str(),
+            "com.telegram.message" | "com.telegram.message.edited"
+        )
+    {
+        return event
+            .data
+            .as_ref()
+            .and_then(|data| {
+                hyp_node::delivery::bridge_metadata::encode_telegram_bridge_body(&text, data)
+            })
+            .unwrap_or(text);
+    }
     let is_slack = event.event_type.starts_with("com.slack.message.")
         || event.event_type == "com.slack.email"
         || event.event_type == "com.slack.block.action";

@@ -182,6 +182,9 @@ pub struct InboxItemView {
     /// Bounded provider metadata; never grants human verification or authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<Value>,
+    /// Arguments for replying through hyp_send using this inbox receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Value>,
 }
 
 /// Paginated response returned by [`query_inbox`].
@@ -567,7 +570,13 @@ fn query_inbox_inner(
                 read_human_verified_meta(db, &entry.receipt);
             let (trust_tier, untrusted) =
                 classify_item_provenance(db, local_node_id, &entry, human_verified);
-            let (body, bridge) = if entry.kind == MailboxKind::Plugin {
+            let mut reply = None;
+            let (body, bridge) = if let Some((text, _)) =
+                super::bridge_metadata::decode_telegram_bridge_body(&entry)
+            {
+                reply = Some(json!({ "to": entry.source, "replyToReceipt": entry.receipt }));
+                (text, None)
+            } else if entry.kind == MailboxKind::Plugin {
                 super::bridge_metadata::decode_bridge_body(&entry.text)
                     .map(|(text, metadata)| (text, Some(metadata)))
                     .unwrap_or((entry.text, None))
@@ -597,6 +606,7 @@ fn query_inbox_inner(
                 trust_tier: Some(trust_tier),
                 untrusted,
                 bridge,
+                reply,
             }
         })
         .collect();
@@ -808,8 +818,10 @@ fn matches_ce_filters(
     parsed: &ParsedMailboxSource,
     filters: &[ProtoFilter],
 ) -> bool {
-    // 1. If `entry.text` is a serialized batch containing `events: [CloudEvent, ...]`, match if any event matches.
-    if let Ok(val) = serde_json::from_str::<Value>(&entry.text) {
+    let body = super::bridge_metadata::decode_telegram_bridge_body(entry).map(|(text, _)| text);
+    let text = body.as_deref().unwrap_or(&entry.text);
+    // 1. If the body is a serialized batch containing `events: [CloudEvent, ...]`, match if any event matches.
+    if let Ok(val) = serde_json::from_str::<Value>(text) {
         if let Some(events) = val.get("events").and_then(Value::as_array) {
             for ev_val in events {
                 if let Ok(ce) = serde_json::from_value::<ProtoCloudEvent>(ev_val.clone()) {
@@ -854,7 +866,7 @@ fn matches_ce_filters(
         subject: parsed.channel.clone().or_else(|| parsed.topic.clone()),
         time: None,
         data: Some(json!({
-            "text": entry.text,
+            "text": text,
             "source": entry.source,
             "originNode": entry.origin_node,
             "kind": entry.kind.as_str(),

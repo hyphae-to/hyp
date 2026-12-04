@@ -3364,6 +3364,12 @@ impl LocalDaemonInner {
             .ok_or_else(|| invalid_request("Expected destination 'to'"))?;
         let handle = self.require_session_handle(session_id)?;
 
+        if args.contains_key("replyToReceipt") {
+            return self
+                .send_telegram_receipt_reply(session_id, &handle, to, args)
+                .await;
+        }
+
         let reaction_present = match args.get("reaction") {
             None | Some(Value::Null) => false,
             Some(Value::String(_)) => true,

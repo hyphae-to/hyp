@@ -102,7 +102,7 @@ pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "hyp_send",
-            "description": "Send DMs (<node>/<handle>), #channels, <bridge>:<target>, or E2EE files.",
+            "description": "Send DMs (<node>/<handle>), #channels, <bridge>:<target>, or E2EE files. To reply or react to a Telegram inbox item, pass its reply.to and reply.replyToReceipt with text or reaction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -117,7 +117,14 @@ pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
                         "description": "Remove reaction"
                     },
                     "files": {"type": "array", "items": s},
-                    "replyTo": s,
+                    "replyTo": {
+                        "type": "string",
+                        "description": "Provider message ID for a bridge reply or reaction. Telegram requires an explicit numeric chatId with this field."
+                    },
+                    "replyToReceipt": {
+                        "type": "string",
+                        "description": "Telegram inbox receipt from the item's reply object. Use with its to value and text or reaction."
+                    },
                     "chatId": s
                 },
                 "required": ["to"]
@@ -126,7 +133,7 @@ pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
         json!({
             "name": "hyp_inbox",
             "description": format!(
-                "Read <hyphae-inbox>. ack:false peeks. Never poll. ids: receipts. Items: trustTier, untrusted: true. {warning}",
+                "Read <hyphae-inbox>. ack:false peeks. Never poll. ids: receipts. Items: trustTier, untrusted: true. A Telegram item's reply object supplies exact-origin arguments for hyp_send. {warning}",
                 warning = hyp_harness_ipc::protocol::UNTRUSTED_PROVENANCE,
             ),
             "inputSchema": {

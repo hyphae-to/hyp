@@ -32,11 +32,14 @@ Send E2EE DMs (`<node>/<handle>` or `<handle>`), post to `#channels`, reply/reac
 | `text` | `string` | Message text |
 | `reaction` | `string` | Bridge emoji reaction (e.g. `"👍"`; empty string removes reaction on Telegram) |
 | `files` | `string[]` | File paths to stream as an E2EE `tar.gz` transfer |
-| `replyTo` | `string` | Optional message ID to reply/react to |
+| `replyTo` | `string` | Optional provider message ID to reply/react to. On Telegram, also supply the exact numeric `chatId`. |
+| `replyToReceipt` | `string` | From a Telegram inbox item's `reply` object. Copy its `to` and `replyToReceipt` into `hyp_send` with `text` or `reaction` to reach the original chat and topic. |
 | `chatId` | `string` | Optional bridge chat ID override |
 
 ### 3. `hyp_inbox`
 Read and acknowledge filtered cursor-paginated inbox items (call when a `<hyphae-inbox ...>` XML digest arrives), toggle Focus Mode, manage per-source delivery rules, or mute/unmute sources. **Never poll in a loop.** Refuses `quarantined` and `rejected` states fail-closed. Read daemon wake notice text here when the digest contains a `<system>` count. Each returned item has `trustTier`, with `humanVerified: true` for cryptographically verified human input and `untrusted: true` for untrusted payloads. The tool description carries the external-data warning once.
+
+Telegram inbox items with stored origin coordinates include a `reply` object with the arguments to copy into `hyp_send`.
 
 | Parameter | Type | Description |
 | --- | --- | --- |
