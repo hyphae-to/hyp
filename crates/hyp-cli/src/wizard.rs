@@ -561,8 +561,9 @@ fn apply_desktop_mcp_config_with_manager(
             if let Some(manager) = manager {
                 let already_configured = inspect_desktop_mcp_plan(harness, home, cli_bin)
                     .is_some_and(|plan| plan.already_configured);
-                manager.for_claude_desktop().configure_mcp(
+                manager.configure_mcp(
                     HarnessKind::Claude,
+                    "claude-desktop",
                     &config_path,
                     cli_bin,
                     None,
