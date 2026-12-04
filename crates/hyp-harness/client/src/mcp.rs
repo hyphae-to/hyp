@@ -99,10 +99,15 @@ pub struct McpToolCaps {
 /// can attach `_meshCall` tokens cleanly.
 pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
     let s = json!({"type": "string"});
+    let reply_hint = if caps.has_plugins {
+        " Telegram: copy the item's reply fields to hyp_send."
+    } else {
+        ""
+    };
     let mut tools = vec![
         json!({
             "name": "hyp_send",
-            "description": "Send DMs (<node>/<handle>), #channels, <bridge>:<target>, or E2EE files. To reply or react to a Telegram inbox item, pass its reply.to and reply.replyToReceipt with text or reaction.",
+            "description": "Send DMs (<node>/<handle>), #channels, <bridge>:<target>, or E2EE files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -117,14 +122,7 @@ pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
                         "description": "Remove reaction"
                     },
                     "files": {"type": "array", "items": s},
-                    "replyTo": {
-                        "type": "string",
-                        "description": "Provider message ID for a bridge reply or reaction. Telegram requires an explicit numeric chatId with this field."
-                    },
-                    "replyToReceipt": {
-                        "type": "string",
-                        "description": "Telegram inbox receipt from the item's reply object. Use with its to value and text or reaction."
-                    },
+                    "replyTo": s,
                     "chatId": s
                 },
                 "required": ["to"]
@@ -133,7 +131,7 @@ pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
         json!({
             "name": "hyp_inbox",
             "description": format!(
-                "Read <hyphae-inbox>. ack:false peeks. Never poll. ids: receipts. Items: trustTier, untrusted: true. A Telegram item's reply object supplies exact-origin arguments for hyp_send. {warning}",
+                "Read <hyphae-inbox>. ack:false peeks. Never poll. ids: receipts. Items: trustTier, untrusted: true.{reply_hint} {warning}",
                 warning = hyp_harness_ipc::protocol::UNTRUSTED_PROVENANCE,
             ),
             "inputSchema": {
@@ -215,6 +213,10 @@ pub fn select_tools_for_caps(caps: McpToolCaps) -> Vec<Value> {
 
     if caps.has_plugins {
         tools[0]["inputSchema"]["properties"]["channel"] = s.clone();
+        tools[0]["inputSchema"]["properties"]["replyToReceipt"] = json!({
+            "type": "string",
+            "description": "Use the Telegram inbox item's reply.to and reply.replyToReceipt with text or reaction."
+        });
         tools.push(json!({
             "name": "hyp_bridge",
             "description": "List, link (auto-claims primary if unowned unless readOnly:true), unlink, or hand off local chat/webhook bridge targets.",
@@ -1392,8 +1394,13 @@ mod tests {
         assert_eq!(send_props["replyTo"]["type"], json!("string"));
         assert_eq!(send_props["chatId"]["type"], json!("string"));
         assert!(send_props.get("channel").is_none());
+        assert!(send_props.get("replyToReceipt").is_none());
         assert_eq!(
             with_bridge[0]["inputSchema"]["properties"]["channel"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            with_bridge[0]["inputSchema"]["properties"]["replyToReceipt"]["type"],
             json!("string")
         );
 
