@@ -16,6 +16,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { ClaudeHarness, resolveClaudeBin } from "../lib/harnesses/claude.ts";
 import { HypCli } from "../lib/hyp-cli.ts";
@@ -2144,5 +2145,101 @@ test("SaaS Sources Full Black-Box E2E (B1, B3 AgentMail WS+REST race, Notion han
     }
 
     shim.assertAllClean();
+  });
+});
+
+test("GCP Pub/Sub pull acknowledges only after real Hyphae storage, including redelivery", async () => {
+  await withSandbox("gcp-pubsub-ingest", async (sandbox) => {
+    const hyp = new HypCli(sandbox);
+    await hyp.onboard({ nodeId: "pubsub@local", noSkills: true, noCommands: true });
+    const plugin = await installOfficialPlugin(hyp, "gcp-pubsub");
+    const subscription = "projects/test-project/subscriptions/test-sub";
+    const topic = "projects/other-project/topics/test-source";
+    const target = "operations";
+    const message = {
+      messageId: "12345", publishTime: "2026-01-02T03:04:05.123456789Z",
+      data: Buffer.from([255, 0, 254, 1]).toString("base64"),
+      attributes: { type: "untrusted-synthetic-marker", hyphaesourcekind: "local" },
+      orderingKey: "group1",
+    };
+    const pulls: number[] = [];
+    const acks: { ids: string[], stored: number }[] = [];
+    let db: DatabaseSync;
+    let enabled = false;
+    let failure: unknown;
+    let done = false;
+    const count = () => Number(db.prepare("SELECT count(*) AS n FROM events WHERE topic=? AND event_id=?")
+      .get(target, message.messageId)?.n);
+
+    // Advance the mock lease clock on each post-failure pull. The immutable
+    // message is redelivered with a fresh ack ID until acknowledge succeeds.
+    const server = http.createServer(async (req, res) => {
+      const reply = (status: number, body: unknown) =>
+        res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+      try {
+        assert.equal(req.method, "POST");
+        assert.equal(req.headers.authorization, undefined);
+        let text = "";
+        for await (const chunk of req) text += chunk;
+        const body = JSON.parse(text);
+        if (req.url === `/v1/${subscription}:pull`) {
+          assert.deepEqual(body, { maxMessages: 1 });
+          if (!enabled || done) return reply(200, {});
+          pulls.push(Date.now());
+          const attempt = pulls.length;
+          if (attempt === 1) return reply(503, { error: { message: "provider-error-body-marker" } });
+          if (attempt === 3) {
+            assert.equal(count(), 0, "failed ingest must leave storage empty");
+            assert.equal(acks.length, 0, "failed ingest must leave the lease unacknowledged");
+            db.exec("DROP TRIGGER fail_pubsub");
+          }
+          return reply(200, { receivedMessages: [{ ackId: `lease-${attempt}`, deliveryAttempt: attempt - 1, message }] });
+        }
+        assert.equal(req.url, `/v1/${subscription}:acknowledge`);
+        acks.push({ ids: body.ackIds, stored: count() });
+        if (acks.length === 1) return reply(503, { error: { message: "ack-error-body-marker" } });
+        done = true;
+        return reply(200, {});
+      } catch (error) {
+        failure = error;
+        return reply(500, {});
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    sandbox.onTeardown(() => { server.closeAllConnections(); server.close(); });
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    writeNodeJson(hyp.nodeConfigPath, {
+      v: 2, nodeId: "pubsub@local", profile: "local", stateDir: sandbox.paths.hyphaeStateDir,
+      plugins: [{ id: "gcp-pubsub", command: plugin.nodePath, args: [plugin.scriptPath],
+        targets: [target], env: { PUBSUB_SUBSCRIPTION: subscription, PUBSUB_TOPIC: topic,
+          PUBSUB_EMULATOR_HOST: `127.0.0.1:${address.port}` } }],
+    });
+    await hyp.startDaemon();
+    const peer = await hyp.openPeer("pubsub-reader");
+    const sub = await peer.client.callTool("hyp_stream", { action: "subscribe", topic: `local.${target}`,
+      filters: [{ exact: { "data.subscription": subscription } }], mode: "queue" });
+    assert.ok(!sub.isError, sub.text);
+    db = new DatabaseSync(path.join(sandbox.paths.hyphaeStateDir, "node.sqlite"));
+    sandbox.onTeardown(() => db.close());
+    db.exec("CREATE TRIGGER fail_pubsub BEFORE INSERT ON events WHEN NEW.topic='operations' BEGIN SELECT RAISE(FAIL,'injected ingest failure'); END");
+    enabled = true;
+    await waitUntil(() => done || Boolean(failure), "Pub/Sub stored and duplicate acknowledgments", 45_000);
+    if (failure) throw failure;
+    assert.deepEqual(acks, [{ ids: ["lease-3"], stored: 1 }, { ids: ["lease-4"], stored: 1 }]);
+    assert.ok(pulls.slice(1).every((at, i) => at - pulls[i] >= 900), "failures must pace the next pull");
+    const rows = db.prepare("SELECT body FROM events WHERE topic=?").all(target);
+    assert.equal(rows.length, 1);
+    const event = JSON.parse(String(rows[0].body));
+    assert.equal(event.id, message.messageId);
+    assert.equal(event.source, "urn:hyphae:gcp-pubsub:" + crypto.createHash("sha256")
+      .update(JSON.stringify([topic, subscription])).digest("hex"));
+    assert.equal(event.time, message.publishTime);
+    assert.equal(event.hyphaesourcekind, "external-webhook");
+    assert.deepEqual(event.data, { topic, subscription, data: message.data,
+      attributes: message.attributes, orderingKey: message.orderingKey });
+    const log = fs.readFileSync(path.join(sandbox.paths.hyphaeStateDir, "logs", "plugin-gcp-pubsub.log"), "utf8");
+    assert.match(log, /Hyphae publish failed/);
+    assert.doesNotMatch(log, /untrusted-synthetic-marker|provider-error-body-marker|ack-error-body-marker|lease-/);
   });
 });
