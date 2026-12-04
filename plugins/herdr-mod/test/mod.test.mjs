@@ -746,8 +746,9 @@ test("U5: multiple pane clients sharing shared() deduplicate in-flight remote SS
   paneC.dispose();
 });
 
-test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay clicks", async () => {
+test("Herdr pill and inspector integrate with the layout", async (t) => {
   const calls = { setShared: [], run: [], openOverlay: [], closeOverlay: [] };
+  const runtime = {};
   let mockProps = {};
   let mockLayout = {
     id: "root",
@@ -775,13 +776,13 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
           shortCircuit: true,
           source: `
             function makeEl(tag, extra = {}) {
-              const node = { tag, props: { ...extra }, children: [], handlers: {} };
+              const node = { tag, props: { ...extra }, nodes: [], handlers: {} };
               const proxy = new Proxy(node, {
                 get(target, prop) {
                   if (prop in target) return target[prop];
                   if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
-                  if (prop === "child") return (c) => { target.children.push(c); return proxy; };
-                  if (prop === "children") return (arr) => { target.children.push(...arr); return proxy; };
+                  if (prop === "child") return (c) => { target.nodes.push(c); return proxy; };
+                  if (prop === "children") return (arr) => { target.nodes.push(...arr); return proxy; };
                   if (prop === "on_click") return (fn) => { target.handlers.click = fn; return proxy; };
                   if (prop === "on_mouse_down") return (_b, fn) => { target.handlers.mouseDown = fn; return proxy; };
                   return (...args) => { target.props[prop] = args; return proxy; };
@@ -804,9 +805,9 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
             import { div } from "gpui-kit";
             export const h_flex = () => div();
             export const v_flex = () => div();
-            export const InputState = {};
+            export const InputState = { new: () => ({ on() {} }) };
             export const Input = {};
-            export const ScrollHandle = {};
+            export const ScrollHandle = { new: () => ({}) };
           `,
         };
       }
@@ -820,14 +821,16 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
             export const closeOverlay = (id) => globalThis.__hyphaeTestMock.calls.closeOverlay.push(id);
             export const shared = () => ["files", "changes"];
             export const checking = () => false;
-            export const focused = () => null;
-            export const terminals = () => [];
+            const runtime = () => globalThis.__hyphaeTestMock.runtime;
+            export const focused = () => runtime().focused ?? null;
+            export const panes = () => runtime().panes ?? [];
+            export const terminals = () => runtime().terminals ?? [];
             export const theme = () => ({});
-            export const home = () => "/unused";
-            export const readTextFile = () => null;
-            export const watchFolder = () => null;
+            export const home = () => runtime().home ?? "/unused";
+            export const readTextFile = (file) => runtime().readTextFile(file);
+            export const watchFolder = (dir) => runtime().watchFolder(dir);
             export const exec = () => null;
-            export const nextCommand = () => null;
+            export const nextCommand = () => runtime().nextCommand;
             export const run = (cmd, args) => globalThis.__hyphaeTestMock.calls.run.push({ cmd, args });
             export const openOverlay = (spec) => globalThis.__hyphaeTestMock.calls.openOverlay.push(spec);
             export const setShared = (k, v) => globalThis.__hyphaeTestMock.calls.setShared.push({ k, v });
@@ -842,6 +845,7 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
     getLayout: () => mockLayout,
     getProps: () => mockProps,
     calls,
+    runtime,
   };
 
   try {
@@ -908,7 +912,7 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
     const findElement = (el, id) => {
       if (!el || typeof el !== "object") return null;
       if (el.props.id?.[0] === id) return el;
-      for (const child of el.children) {
+      for (const child of el.nodes) {
         const found = findElement(child, id);
         if (found) return found;
       }
@@ -1027,6 +1031,99 @@ test("pill.js renderHyphaePill integrates cleanly and dispatches dock vs overlay
     headerClose().handlers.click();
     assert.deepEqual(calls.closeOverlay, ["standalone"]);
 
+    await t.test("rendering again recovers both local queues before another timer tick", async (subtest) => {
+      const { default: HyphaePane } = await import("../mods/hyphae-pane/main.js");
+      const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "hyp-herdr-render-"));
+      subtest.after(() => fs.rmSync(tempHome, { recursive: true, force: true }));
+      const configDir = path.join(tempHome, ".config", "hyphae");
+      const uiDir = path.join(configDir, "fixture-state", "ui");
+      fs.mkdirSync(uiDir, { recursive: true });
+      fs.writeFileSync(path.join(configDir, "node.json"), JSON.stringify({ stateDir: "fixture-state" }));
+      const statePath = path.join(uiDir, "state.json");
+      let now = 1_800_000_000_000;
+      subtest.mock.method(Date, "now", () => now);
+      const session = {
+        sessionId: "claude:fixture",
+        enrolled: true,
+        handle: "fixture",
+        herdrTerminals: [{ terminalId: "t4k", createdMs: 100 }],
+      };
+      const queuedItems = [31, 32, 34, 35].map((hours) => ({
+        receipt: `fixture-${hours}`, source: `node/sender-${hours}`,
+        receivedAt: now - hours * 3_600_000, kind: "message",
+      }));
+      const writeSnapshot = (rev, items) => {
+        const next = {
+          rev, byHerdrTerminal: { t4k: session.sessionId }, sessions: [{
+            ...session, counts: { queued: items.length },
+            unreadBreakdown: { messages: items.length }, details: { queuedItems: items },
+          }],
+        };
+        fs.writeFileSync(statePath + ".tmp", JSON.stringify(next));
+        fs.renameSync(statePath + ".tmp", statePath);
+      };
+      writeSnapshot(10, queuedItems);
+
+      const tasks = [];
+      const ready = Promise.withResolvers();
+      let loaded = 0;
+      const cx = {
+        focus_handle: () => ({}),
+        notify() { if (++loaded === 2) ready.resolve(); },
+        spawn(fn) { tasks.push(fn(cx)); },
+        timer: { every() {} }, // No tick is delivered while the views are hidden.
+      };
+      let stopCommands;
+      const nextCommand = new Promise((_, reject) => { stopCommands = reject; });
+      nextCommand.catch(() => {});
+      Object.assign(runtime, {
+        home: tempHome,
+        focused: { terminal: "t4k" },
+        panes: [{ pane: "p1", terminal: "t4k" }],
+        terminals: [{ address: "t4k", state: "live", created_ms: 100 }],
+        readTextFile: (file) => fs.promises.readFile(file, "utf8"),
+        watchFolder: (dir) => {
+          assert.equal(dir, uiDir);
+          let cancel;
+          const watch = new Promise((resolve) => { cancel = () => resolve([]); });
+          watch.cancel = cancel;
+          return watch;
+        },
+        nextCommand,
+      });
+      mockProps = { pane: "p1" };
+      const localPanel = new HyphaePanel();
+      const localPane = new HyphaePane();
+      const labels = (el) => typeof el === "string" ? [el] : (el?.nodes ?? []).flatMap(labels);
+      try {
+        localPanel.init(mockProps, cx);
+        localPane.init(mockProps, cx);
+        // The two watch tasks announce their first successful read before waiting.
+        await ready.promise;
+        const startupTasks = tasks.length;
+        localPanel.tab = "queue";
+        const oldPanelText = labels(localPanel.render(cx));
+        assert.ok(oldPanelText.includes("Queue (4)"));
+        assert.ok(queuedItems.every(({ source }) => oldPanelText.includes(source)));
+        assert.ok(labels(localPane.render(cx)).some((label) => label.includes("4q")));
+
+        writeSnapshot(11, []);
+        now += 10_000;
+        // The atomic replacement produces no folder event in this fixture.
+        localPanel.render(cx);
+        localPane.render(cx);
+        await Promise.all(tasks.slice(startupTasks));
+        const panelText = labels(localPanel.render(cx));
+        assert.ok(panelText.includes("Queue (0)"), panelText.join(" | "));
+        assert.ok(queuedItems.every(({ source }) => !panelText.includes(source)));
+        assert.ok(labels(localPane.render(cx)).every((label) => !label.includes("4q")));
+      } finally {
+        await localPanel.close(cx);
+        await localPane.close(cx);
+        stopCommands(new Error("fixture closed"));
+        await Promise.allSettled(tasks);
+      }
+    });
   } finally {
     delete globalThis.__hyphaeTestMock;
     hooks.deregister();

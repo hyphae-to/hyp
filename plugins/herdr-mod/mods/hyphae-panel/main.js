@@ -1493,8 +1493,12 @@ export default class HyphaePanel extends View {
 
     const t = theme();
     const target = this.resolveTarget();
-    if (!checking() && target.machine) {
-      this.client.ensureRemoteFresh(target.machine, cx, false);
+    if (!checking()) {
+      if (target.machine) {
+        this.client.ensureRemoteFresh(target.machine, cx, false);
+      } else {
+        this.client.ensureLocal(cx);
+      }
     }
 
     const kvOnline = this.kvTargetOnline(target);
