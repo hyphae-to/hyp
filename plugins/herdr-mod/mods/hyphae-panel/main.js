@@ -85,7 +85,9 @@ export default class HyphaePanel extends View {
     this.kvCursor = 0;
     this.overrideTerminal = initialProps?.terminal ?? null;
     this.overrideSessionId = null;
-    this.lastFocusedTerminal = checking() ? null : focused()?.terminal ?? null;
+    const active = checking() ? null : focused();
+    this.lastFocusedTab = active?.tab ?? null;
+    this.lastFocusedTerminal = active?.terminal ?? null;
     this.lastSelectedAt = 0;
     this.busy = false;
     this.statusNote = null;
@@ -192,7 +194,18 @@ export default class HyphaePanel extends View {
     const at = Number(sel.at) || 0;
     if (at <= this.lastSelectedAt) return;
     this.lastSelectedAt = at;
-    this.lastFocusedTerminal = focused()?.terminal ?? null;
+    const active = focused();
+    const tab = active?.tab ?? null;
+    const terminal = active?.terminal ?? null;
+    // Shared selections survive panel remounts. A pick from another tab or
+    // focus context must not replace the terminal the user is now viewing.
+    if (Object.hasOwn(sel, "tab")) {
+      if (sel.tab !== tab || sel.focusedTerminal !== terminal) return;
+    } else if (sel.terminal !== terminal) {
+      return;
+    }
+    this.lastFocusedTab = tab;
+    this.lastFocusedTerminal = terminal;
     if (sel.terminal) {
       this.overrideTerminal = sel.terminal;
       this.overrideSessionId = sel.sessionId ?? null;
@@ -204,8 +217,11 @@ export default class HyphaePanel extends View {
 
   resolveTarget() {
     const f = focused();
+    const activeTab = f?.tab ?? null;
     const activeTerminal = f?.terminal ?? null;
-    if (activeTerminal && activeTerminal !== this.lastFocusedTerminal) {
+    if (activeTab !== this.lastFocusedTab ||
+        (activeTerminal && activeTerminal !== this.lastFocusedTerminal)) {
+      this.lastFocusedTab = activeTab;
       this.lastFocusedTerminal = activeTerminal;
       this.overrideTerminal = null;
       this.overrideSessionId = null;
@@ -1481,7 +1497,7 @@ export default class HyphaePanel extends View {
     const msg = remoteStatus?.error
       ? `Remote ${sanitizeUiText(target.machine, 24)}: ${remoteStatus.error}`
       : !target.snapshot
-        ? "Waiting for local Hyphae daemon (`hyp node start`)…"
+        ? target.machine ? "Waiting for remote Hyphae state…" : "Waiting for local Hyphae daemon (`hyp node start`)…"
         : target.terminal
           ? `Terminal ${sanitizeUiText(target.terminal, 28)} is not enrolled in Hyphae.`
           : "Focus a Herdr terminal running an agent to inspect its Hyphae thread.";

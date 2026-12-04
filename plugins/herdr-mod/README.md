@@ -17,7 +17,7 @@ When a shell is viewing an enrolled terminal through `hc attach <terminal-id>`, 
 ## Snapshot Architecture
 
 - **Local panes:** Watches `~/.config/hyphae/ui/` (or `<stateDir>/ui` from `node.json`, with `~/.config/hyphae/state/ui` fallback) using Herdr's native `watchFolder` + `readTextFile("state.json")` — immediate watch updates plus a snapshot reread on the existing 10-second timer to recover missed events; zero subprocess spawns.
-- **Remote SSH spaces (`maple-relay/t4g`):** Deduplicates in-flight and cached fetches across all panes on the same remote host through `shared("hyphae.remoteInFlight")` + `shared("hyphae.remoteCache")` and runs `exec("hyp", ["inspect", "--all", "--json"], { on: machine })` with exponential backoff.
+- **Remote SSH spaces (`maple-relay/t4g`):** The pane and inspector share a snapshot and in-flight fetch per machine. When `jq` is available on that machine, `hyp inspect --all --json` is filtered there to session candidates for live terminal IDs. The filter keeps every verified binding on each candidate. The cache refreshes when the machine's live terminal IDs or creation pins change, and failed fetches use exponential backoff.
 - **Attached views:** The inspector checks `hc get --json` on the shell's own core using its existing refresh timer. It confirms the foreground client's socket peer with `ss` on Linux or `lsof` on macOS and retains only terminal IDs and creation timestamps. A direct session takes precedence.
 - **Strict metadata boundary:** Neither `ui/state.json` nor the Herdr mods ever read or render message bodies, CloudEvent `data`, wakeup `note`s, quarantined payloads, or secrets. Quarantined alerts direct you to `hyp gate review` in your terminal.
 

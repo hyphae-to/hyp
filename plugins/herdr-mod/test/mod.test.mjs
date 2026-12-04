@@ -398,53 +398,106 @@ test("Linux attachment limits a busy host's socket table before parsing in the m
   assert.deepEqual(view.resolve("t1", snapshot), { via: "t2", entry: session });
 });
 
-test("the remote inspector keeps all candidates for live terminal IDs", {
+test("the pane and inspector share scoped snapshots across restarts and remote tab switches", {
   skip: process.platform === "win32" || spawnSync("jq", ["--version"]).status !== 0,
 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphae-inspector-snapshot-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, "hyp"), "#!/bin/sh\n/bin/cat \"$HYP_TEST_SNAPSHOT\"\n", { mode: 0o700 });
   const snapshotFile = path.join(dir, "snapshot");
-  const native = { sessionId: "native", enrolled: true, herdrTerminals: [{ terminalId: "remote/t2", createdMs: 200 }] };
-  const competing = { sessionId: "competing", herdrTerminals: [{ terminalId: "t2", createdMs: 200 }] };
-  const legacy = { sessionId: "legacy", herdrTerminalId: " t3 ", herdrCreatedMs: 300 };
-  const unrelated = { sessionId: "unrelated", herdrTerminalId: "t4" };
-  fs.writeFileSync(snapshotFile, JSON.stringify({
-    ok: true, data: { sessions: [native, competing, legacy, unrelated], byHerdrTerminal: { t3: "legacy" } },
+  const lead = { sessionId: "lead", enrolled: true, counts: { subscriptions: 6 },
+    herdrTerminalId: "t1d", herdrCreatedMs: 100, herdrTerminals: [] };
+  const ops = { sessionId: "ops", enrolled: true,
+    herdrTerminalId: "t1mm", herdrCreatedMs: 200, herdrTerminals: [] };
+  const competing = { sessionId: "competing", herdrTerminals: [{ terminalId: "t1mm", createdMs: 300 }] };
+  const other = { sessionId: "other", herdrTerminalId: " t1mm ", herdrCreatedMs: 300 };
+  const wrongMachine = { ...competing, herdrTerminals: [{ terminalId: "other/t1mm", createdMs: 300 }] };
+  const writeSnapshot = (sessions) => fs.writeFileSync(snapshotFile, JSON.stringify({
+    ok: true, data: { sessions, byHerdrTerminal: { t1d: "lead", t1mm: "ops", t1cq: "ops" } },
   }));
+  writeSnapshot([lead, ops]);
   const tasks = [];
-  const scopes = [];
+  const requests = [];
   const store = new Map();
-  const terms = [{ address: "remote/t2", state: "live", created_ms: 200 }, { address: "other/t4", state: "live" }];
+  const terms = [
+    { address: "remote/t1d", state: "live", created_ms: 100 },
+    { address: "remote/t1mm", state: "live", created_ms: 300 },
+    { address: "other/t1mm", state: "live", created_ms: 300 },
+  ];
   const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
-  const client = createInspectorClient({
+  const host = {
     shared: (key) => store.get(key),
     setShared: (key, value) => store.set(key, value),
     terminals: () => terms,
-    exec: async (command, args) => {
-      scopes.push(JSON.parse(args.at(-1)));
+    exec: async (command, args, { on }) => {
+      requests.push([on, JSON.parse(args.at(-1))]);
       const { status, stdout, stderr } = spawnSync(command, args, {
         encoding: "utf8",
         env: {
           ...process.env,
-          PATH: `${dir}${path.delimiter}${process.env.PATH}`,
+          PATH: dir + path.delimiter + process.env.PATH,
           HYP_TEST_SNAPSHOT: snapshotFile,
         },
       });
       return { code: status, stdout, stderr };
     },
-  }, { compactRemote: true });
-  t.after(() => client.dispose());
-  client.ensureRemoteFresh("remote", cx);
+  };
+  const pane = createHyphaeClient(host, { compactRemote: true });
+  const panel = createInspectorClient(host, { compactRemote: true });
+  t.after(() => { pane.dispose(); panel.dispose(); });
+  pane.ensureRemoteFresh("remote", cx);
+  panel.ensureRemoteFresh("remote", cx);
   await Promise.all(tasks.splice(0));
-  assert.deepEqual(client.getSnapshot("remote").sessions, [native, competing]);
-  assert.equal(client.resolveTerminal("remote/t2").entry, null, "an ambiguous native binding remains ambiguous");
+  assert.deepEqual(requests, [["remote", { t1d: 100, t1mm: 300 }]]);
+  for (const client of [pane, panel]) {
+    assert.equal(client.resolveTerminal("remote/t1d").entry, null, "an exact wake pin cannot replace a closed binding");
+    assert.equal(client.resolveTerminal("remote/t1mm").entry, null, "the ops wake pin describes the old incarnation");
+  }
 
-  terms.push({ address: "remote/t3", state: "live", created_ms: 300 });
-  client.ensureRemoteFresh("remote", cx);
+  lead.herdrTerminals = [{ terminalId: "t1d", createdMs: 100 }];
+  ops.herdrTerminals = [{ terminalId: "t1cq", createdMs: 200 }, { terminalId: "remote/t1mm", createdMs: 300 }];
+  writeSnapshot([lead, ops, wrongMachine]);
+  panel.ensureRemoteFresh("remote", cx, true);
   await Promise.all(tasks.splice(0));
-  assert.deepEqual(scopes, [{ t2: true }, { t2: true, t3: true }]);
-  assert.deepEqual(client.resolveTerminal("remote/t3").entry, legacy);
+  for (const client of [pane, panel]) {
+    const snapshot = client.getSnapshot("remote");
+    assert.deepEqual(snapshot.sessions, [lead, ops], "keep every binding on the selected session");
+    assert.equal(Object.hasOwn(snapshot.byHerdrTerminal, "t1cq"), false);
+    assert.equal(client.resolveTerminal("remote/t1d").entry?.counts.subscriptions, 6);
+    assert.equal(client.resolveTerminal("remote/t1mm").entry?.sessionId, "ops");
+  }
+
+  writeSnapshot([other]);
+  pane.ensureRemoteFresh("other", cx);
+  await Promise.all(tasks.splice(0));
+  assert.equal(panel.resolveTerminal("other/t1mm").entry?.sessionId, "other");
+  assert.equal(panel.resolveTerminal("remote/t1mm").entry?.sessionId, "ops");
+
+  const delayed = Promise.withResolvers();
+  const closingPane = createHyphaeClient({ ...host, exec: () => delayed.promise }, { compactRemote: true });
+  closingPane.ensureRemoteFresh("remote", cx, true);
+  const oldFetch = tasks.pop();
+  closingPane.dispose();
+  writeSnapshot([lead, ops]);
+  panel.ensureRemoteFresh("remote", cx, true);
+  await Promise.all(tasks.splice(0));
+  assert.equal(requests.length, 4, "a remounted view can refresh after the old fetch owner closes");
+  delayed.resolve({ code: 0, stdout: '{"ok":true,"data":{"sessions":[]}}' });
+  await oldFetch;
+  assert.equal(panel.resolveTerminal("remote/t1mm").entry?.sessionId, "ops", "a closed pane cannot overwrite the new snapshot");
+
+  writeSnapshot([lead, ops, competing]);
+  panel.ensureRemoteFresh("remote", cx, true);
+  await Promise.all(tasks.splice(0));
+  assert.equal(pane.resolveTerminal("remote/t1mm").entry, null, "keep competing claims even if unenrolled");
+  const start = requests.length;
+  terms[1].created_ms = 400;
+  assert.equal(panel.getSnapshot("remote"), null, "recycling an ID invalidates a prior scope");
+  pane.ensureRemoteFresh("remote", cx);
+  await Promise.all(tasks.splice(0));
+  assert.deepEqual(requests.slice(start), [["remote", { t1d: 100, t1mm: 400 }]]);
+  assert.equal(panel.resolveTerminal("remote/t1mm").entry, null);
+  assert.equal(panel.resolveTerminal("other/t1mm").entry?.sessionId, "other");
 });
 
 test("nested attachments require exact, unique live pins and discard superseded probes", async () => {
@@ -494,10 +547,11 @@ test("panel selection cannot bypass terminal incarnation or native-session ambig
         "hyphae-target:gpui-kit": "export class View {} export const div=()=>null, svg=()=>null, image=()=>null;",
         "hyphae-target:gpui-base": "export class InputState {} export class Input {} export class ScrollHandle {} export const v_flex=()=>null, h_flex=()=>null;",
         "hyphae-target:herdr": `
-          export const focused=()=>({terminal:'remote-host/t1'}), terminals=()=>[],
+          export const state={focus:{tab:"lead",terminal:"remote-host/t1"},selection:null};
+          export const focused=()=>state.focus, terminals=()=>[],
             layout=()=>null, props=()=>null, run=()=>null, theme=()=>null, home=()=>null,
             readTextFile=()=>null, watchFolder=()=>null, closeOverlay=()=>null,
-            shared=()=>null, setShared=()=>null, checking=()=>false, nextCommand=()=>null;
+            shared=()=>state.selection, setShared=()=>null, checking=()=>false, nextCommand=()=>null;
           export const calls=[];
           export const exec=async (...args)=>{calls.push(args); return {code:0, stdout:'{"ok":true}'};};
         `,
@@ -509,13 +563,14 @@ test("panel selection cannot bypass terminal incarnation or native-session ambig
   try {
     const { default: Panel } = await import("../mods/hyphae-panel/main.js?terminal-identity");
     const panel = new Panel();
+    panel.lastFocusedTab = "lead";
     panel.lastFocusedTerminal = "remote-host/t1";
     panel.overrideTerminal = "remote-host/t1";
     panel.overrideSessionId = "claude:stale";
     const snapshot = { daemon: { online: true }, sessions: [{ sessionId: "claude:stale", herdrTerminalId: "t1" }] };
     panel.client = { resolveTerminal: () => ({ machine: "remote-host", address: "remote-host/t1", rawTid: "t1", entry: null, snapshot }) };
     assert.equal(panel.resolveTarget().sessionId, null, "a stale pinned selection cannot re-enable session controls");
-    const { calls } = await import("hyphae-target:herdr");
+    const { calls, state } = await import("hyphae-target:herdr");
     const tasks = [];
     const cx = { notify() {}, spawn(fn) { tasks.push(fn(this)); } };
     panel.runAction("focus", { enabled: true }, "Focused", cx);
@@ -559,6 +614,20 @@ test("panel selection cannot bypass terminal incarnation or native-session ambig
     assert.equal(calls.length, actions.length, "no mirrored action reaches the exec boundary");
     panel.overrideSessionId = "claude:stale";
     assert.equal(panel.resolveTarget().sessionId, null, "a stale session pin cannot select a mirrored session");
+
+    panel.lastSelectedAt = 0;
+    state.selection = { terminal: "remote-host/t2", sessionId: "claude:mirrored",
+      tab: "lead", focusedTerminal: "remote-host/t1", at: 1 };
+    panel.syncExternalSelection();
+    assert.equal(panel.overrideTerminal, "remote-host/t2", "a click on a sibling pane can select it");
+    state.focus = { tab: "ops", terminal: "remote-host/t3" };
+    panel.resolveTarget();
+    assert.equal(panel.overrideTerminal, null, "switching tabs clears the prior pill selection");
+    state.focus = { tab: "other", terminal: "other-host/t1" };
+    const remounted = new Panel();
+    remounted.lastSelectedAt = 0;
+    remounted.syncExternalSelection();
+    assert.equal(remounted.overrideTerminal, undefined, "a remounted dock ignores another tab's saved pill selection");
   } finally {
     hooks.deregister();
   }
