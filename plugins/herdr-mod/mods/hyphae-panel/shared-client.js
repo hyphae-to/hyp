@@ -19,9 +19,62 @@ const REMOTE_REFRESH_MS = 10_000;
 const REMOTE_MAX_BACKOFF_MS = 60_000;
 const REMOTE_CACHE_KEY = "hyphae.remoteCache";
 const REMOTE_INFLIGHT_KEY = "hyphae.remoteInFlight";
+const SCOPED_REMOTE_CACHE_KEY = "hyphae.scopedRemoteCache";
+const SCOPED_REMOTE_INFLIGHT_KEY = "hyphae.scopedRemoteInFlight";
 const CONTROL_TIMEOUT_MS = 10_000;
 const REMOTE_INSPECT_TIMEOUT_MS = 8_000;
 const REMOTE_INFLIGHT_TTL_MS = REMOTE_INSPECT_TIMEOUT_MS + 4_000;
+
+// Limit history before Herdr has to parse and share the remote snapshot. Keep
+// all candidates for live terminal IDs, including competing or unenrolled ones.
+// On hosts without jq, use the regular Hyphae command.
+const INSPECT_REMOTE_TERMINALS = `
+  if ! command -v jq >/dev/null 2>&1; then
+    exec hyp inspect --all --json
+  fi
+  snapshot=$(hyp inspect --all --json) || exit $?
+  printf '%s\\n' "$snapshot" | jq -c --arg machine "$1" --argjson ids "$2" '
+    def trim: gsub("^\\\\s+|\\\\s+$"; "");
+    def in_view:
+      if type == "string" then
+        (trim | split("/") | map(trim)) as $parts |
+        ($parts | length) as $len |
+        if $len == 1 or ($len == 2 and $parts[0] == $machine) then
+          $parts[-1] as $id | $ids | has($id)
+        else false end
+      else false end;
+    if .ok == true and (.data.sessions | type) == "array" then
+      .data.sessions |= map(select(
+        if has("herdrTerminals") then
+          (.herdrTerminals | if type == "array" then any(.[]; .terminalId? | in_view) else false end)
+        else (.herdrTerminalId | in_view)
+        end
+      )) |
+      .data.byHerdrTerminal |= (if type == "object" then with_entries(select(.key | in_view)) else . end)
+    else . end'
+`;
+
+function remoteTerminalScope(terminals, machine) {
+  const bindings = terminals
+    .filter((term) => term?.state === "live")
+    .map((term) => ({ ...parseTerminalAddress(term.address), pin: term.created_ms }))
+    .filter((term) => term.machine === machine && term.rawTid)
+    .map(({ rawTid, pin }) => [rawTid, Number.isSafeInteger(pin) && pin > 0 ? pin : null]);
+  return JSON.stringify(Object.fromEntries(bindings.sort()));
+}
+
+async function inspectRemote(host, machine, scope) {
+  const options = { on: machine, timeout: REMOTE_INSPECT_TIMEOUT_MS };
+  if (scope === null) return host.exec("hyp", ["inspect", "--all", "--json"], options);
+  const startedAt = Date.now();
+  try {
+    return await host.exec("sh", ["-c", INSPECT_REMOTE_TERMINALS, "hyphae-inspect", machine, scope], options);
+  } catch (error) {
+    const remaining = REMOTE_INSPECT_TIMEOUT_MS - (Date.now() - startedAt);
+    if (remaining <= 0) throw error;
+    return host.exec("hyp", ["inspect", "--all", "--json"], { ...options, timeout: remaining });
+  }
+}
 
 /**
  * Qualifies a channel target as `<hostNode>/<channel>` so `hyp session leave`
@@ -509,9 +562,11 @@ export async function executeSessionControl(host, action, target, payload = {}) 
  * Stateful per-mod-instance Hyphae client handling:
  * - Local `watchFolder(<state_dir>/ui)` + bounded snapshot recovery on the host timer
  * - Explicit `watch.cancel()` cleanup via `dispose()` (called from `async close(cx)`)
- * - Deduplicated remote SSH machine cache (`shared("hyphae.remoteCache")`) with backoff
+ * - Deduplicated remote SSH machine cache with backoff
  */
-export function createHyphaeClient(host) {
+export function createHyphaeClient(host, { compactRemote = false } = {}) {
+  const remoteCacheKey = compactRemote ? SCOPED_REMOTE_CACHE_KEY : REMOTE_CACHE_KEY;
+  const remoteInFlightKey = compactRemote ? SCOPED_REMOTE_INFLIGHT_KEY : REMOTE_INFLIGHT_KEY;
   let localSnapshot = null;
   let localUiDirs = [];
   let activeWatchDir = null;
@@ -520,7 +575,7 @@ export function createHyphaeClient(host) {
   let disposed = false;
   let localLoadInFlight = false;
   let localLoadedAt = null;
-  const remoteInFlight = new Set();
+  const remoteInFlight = new Map();
 
   async function resolveLocalDirs() {
     if (localUiDirs.length > 0) return localUiDirs;
@@ -599,28 +654,33 @@ export function createHyphaeClient(host) {
   }
 
   function getRemoteCache() {
-    const raw = host.shared(REMOTE_CACHE_KEY);
+    const raw = host.shared(remoteCacheKey);
     return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   }
 
   function updateRemoteCache(machine, entry) {
     const prev = getRemoteCache();
-    host.setShared(REMOTE_CACHE_KEY, { ...prev, [machine]: entry });
+    host.setShared(remoteCacheKey, { ...prev, [machine]: entry });
+  }
+
+  function getScope(machine) {
+    return compactRemote ? remoteTerminalScope(host.terminals?.() ?? [], machine) : null;
   }
 
   function getSnapshot(machine = null) {
     if (!machine) return localSnapshot;
-    const cached = getRemoteCache()[machine];
-    return cached?.snapshot ?? null;
+    return getRemoteStatus(machine)?.snapshot ?? null;
   }
 
   function getRemoteStatus(machine) {
     if (!machine) return null;
-    return getRemoteCache()[machine] ?? null;
+    const cached = getRemoteCache()[machine];
+    if (compactRemote && cached?.scope !== getScope(machine)) return null;
+    return cached ?? null;
   }
 
   function getRemoteInFlight() {
-    const raw = host.shared(REMOTE_INFLIGHT_KEY);
+    const raw = host.shared(remoteInFlightKey);
     return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   }
 
@@ -635,10 +695,10 @@ export function createHyphaeClient(host) {
       if (!(machine in prev)) return;
       const next = { ...prev };
       delete next[machine];
-      host.setShared(REMOTE_INFLIGHT_KEY, next);
+      host.setShared(remoteInFlightKey, next);
       return;
     }
-    host.setShared(REMOTE_INFLIGHT_KEY, { ...prev, [machine]: startedAt });
+    host.setShared(remoteInFlightKey, { ...prev, [machine]: startedAt });
   }
 
   function ensureRemoteFresh(machine, cx, force = false) {
@@ -649,27 +709,27 @@ export function createHyphaeClient(host) {
     if (isRemoteInFlightShared(machine, now)) {
       return;
     }
+    const scope = getScope(machine);
     const cached = getRemoteCache()[machine];
     const minInterval = cached?.backoffMs || REMOTE_REFRESH_MS;
-    if (!force && cached?.fetchedAt && now - cached.fetchedAt < minInterval) {
+    if (!force && (!compactRemote || cached?.scope === scope) &&
+      cached?.fetchedAt && now - cached.fetchedAt < minInterval) {
       return;
     }
 
-    remoteInFlight.add(machine);
     const lockToken = now;
+    remoteInFlight.set(machine, lockToken);
     setRemoteInFlightShared(machine, lockToken);
     cx.spawn(async (spawnCx) => {
       try {
-        const res = await host.exec("hyp", ["inspect", "--all", "--json"], {
-          on: machine,
-          timeout: REMOTE_INSPECT_TIMEOUT_MS,
-        });
-        if (disposed) return;
+        const res = await inspectRemote(host, machine, scope);
+        if (disposed || getRemoteInFlight()[machine] !== lockToken) return;
         if (res.code === 0) {
           const snap = parseSnapshotJson(res.stdout);
           if (snap) {
             updateRemoteCache(machine, {
               snapshot: snap,
+              scope,
               fetchedAt: Date.now(),
               backoffMs: REMOTE_REFRESH_MS,
               error: null,
@@ -684,21 +744,23 @@ export function createHyphaeClient(host) {
           (prev?.backoffMs || REMOTE_REFRESH_MS) * 2
         );
         updateRemoteCache(machine, {
-          snapshot: prev?.snapshot ?? null,
+          snapshot: compactRemote ? null : prev?.snapshot ?? null,
+          scope,
           fetchedAt: Date.now(),
           backoffMs: nextBackoff,
           error: sanitizeUiText(res.stderr || `hyp inspect failed (${res.code})`, 140),
         });
         spawnCx.notify();
       } catch (err) {
-        if (disposed) return;
+        if (disposed || getRemoteInFlight()[machine] !== lockToken) return;
         const prev = getRemoteCache()[machine];
         const nextBackoff = Math.min(
           REMOTE_MAX_BACKOFF_MS,
           (prev?.backoffMs || REMOTE_REFRESH_MS) * 2
         );
         updateRemoteCache(machine, {
-          snapshot: prev?.snapshot ?? null,
+          snapshot: compactRemote ? null : prev?.snapshot ?? null,
+          scope,
           fetchedAt: Date.now(),
           backoffMs: nextBackoff,
           error: sanitizeUiText(String(err), 140),
@@ -706,7 +768,7 @@ export function createHyphaeClient(host) {
         spawnCx.notify();
       } finally {
         remoteInFlight.delete(machine);
-        if (getRemoteInFlight()[machine] === lockToken) {
+        if (!disposed && getRemoteInFlight()[machine] === lockToken) {
           setRemoteInFlightShared(machine, null);
         }
       }
@@ -719,7 +781,11 @@ export function createHyphaeClient(host) {
     const snapshot = getSnapshot(parsed.machine);
     let expectedCreatedMs = null;
     if (typeof host.terminals === "function") {
-      const term = host.terminals().find((x) => x && x.address === parsed.address);
+      const matches = host.terminals().filter((x) => x?.address === parsed.address);
+      const [term] = matches;
+      if (matches.length > 1 || (compactRemote && parsed.machine && term?.state !== "live")) {
+        return { ...parsed, entry: null, snapshot };
+      }
       if (term?.state && term.state !== "live") return { ...parsed, entry: null, snapshot };
       if (term && Number.isFinite(term.created_ms)) {
         expectedCreatedMs = term.created_ms;
@@ -758,6 +824,10 @@ export function createHyphaeClient(host) {
 
   function dispose() {
     disposed = true;
+    for (const [machine, lockToken] of remoteInFlight) {
+      if (getRemoteInFlight()[machine] === lockToken) setRemoteInFlightShared(machine, null);
+    }
+    remoteInFlight.clear();
     if (activeWatch && typeof activeWatch.cancel === "function") {
       try {
         activeWatch.cancel();

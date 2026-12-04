@@ -67,7 +67,7 @@ export default class HyphaePane extends View {
       shared,
       setShared,
       terminals,
-    });
+    }, { compactRemote: true });
 
     if (checking()) return;
 
