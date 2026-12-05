@@ -41,7 +41,8 @@ if [ "$FIXTURE_MODE" = offline ]; then
 elif [ "$FIXTURE_MODE" = masked ]; then
     load_state=masked
     fragment=/dev/null
-elif [ "$FIXTURE_MODE" = missing ] || [ ! -f "$fragment" ]; then
+elif [ "$FIXTURE_MODE" = missing ] || [ ! -f "$fragment" ] ||
+     { [ "$FIXTURE_MODE" = stale ] && [ ! -f "$FIXTURE/reloaded" ]; }; then
     load_state=not-found
     fragment=
 fi
@@ -50,6 +51,7 @@ case "$*" in
     "show --all --property=LoadState,ActiveState,FragmentPath $unit")
         active=inactive
         if [ -f "$FIXTURE/active" ] && [ "$load_state" = loaded ]; then active=active; fi
+        if [ "$FIXTURE_MODE" = crash ] && [ -f "$FIXTURE/crashed" ]; then active=failed; fi
         printf 'LoadState=%s\nActiveState=%s\nFragmentPath=%s\n' "$load_state" "$active" "$fragment"
         if [ "$load_state" = not-found ]; then exit 4; fi
         ;;
@@ -67,9 +69,11 @@ case "$*" in
             done < "$fragment"
         fi
         : > "$FIXTURE/active"
+        if [ "$FIXTURE_MODE" = crash ]; then : > "$FIXTURE/crashed"; fi
         ;;
     "stop $unit"|"disable --now $unit") /bin/rm -f "$FIXTURE/active";;
-    "daemon-reload"|"reset-failed $unit"|"enable $unit") ;;
+    "daemon-reload") : > "$FIXTURE/reloaded";;
+    "reset-failed $unit"|"enable $unit") ;;
     *) exit 99;;
 esac
 "#;
@@ -192,16 +196,11 @@ fn service_actions_use_the_external_fragment_without_owning_it() {
     assert!(!calls.contains("disable"));
     assert!(!calls.contains("enable"));
 
-    let report = run(
-        &mut service("status").arg("--home").arg(&fixture.home),
-        true,
-    );
+    let report = run(service("status").arg("--home").arg(&fixture.home), true);
     assert_eq!(report["data"]["installed"], false);
-    run(
-        &mut service("restart").arg("--home").arg(&fixture.home),
-        false,
-    );
-    run(&mut service("status").env("HYPHAE_NO_SERVICE", "1"), true);
+    assert!(report["next"].as_array().is_none_or(Vec::is_empty));
+    run(service("restart").arg("--home").arg(&fixture.home), false);
+    run(service("status").env("HYPHAE_NO_SERVICE", "1"), true);
     assert_eq!(fixture.calls(), calls);
 
     fs::create_dir_all(fixture.local_unit.parent().unwrap()).unwrap();
@@ -249,6 +248,31 @@ fn offline_status_and_uninstall_respect_previous_local_installs() {
     );
     assert_eq!(fs::read_to_string(&fixture.local_unit).unwrap(), previous);
 
+    let legacy_custom = previous.replace("hyp daemon", "hyp daemon --config %h/custom.json");
+    fs::write(&fixture.local_unit, &legacy_custom).unwrap();
+    run(
+        fixture
+            .cmd("local", &fixture.local_unit)
+            .args(["service", "uninstall"]),
+        false,
+    );
+    assert_eq!(
+        fs::read_to_string(&fixture.local_unit).unwrap(),
+        legacy_custom
+    );
+    fs::write(&fixture.local_unit, previous).unwrap();
+
+    let report = run(
+        fixture
+            .cmd("stale", &fixture.local_unit)
+            .args(["service", "restart"]),
+        true,
+    );
+    assert_eq!(
+        report["data"]["unitPath"],
+        fixture.local_unit.to_str().unwrap()
+    );
+    assert!(fixture.path("reloaded").exists());
     let report = run(
         fixture
             .cmd("local", &fixture.local_unit)
@@ -270,10 +294,10 @@ fn offline_status_and_uninstall_respect_previous_local_installs() {
         true,
     );
     assert_eq!(report["data"]["configOwned"], true);
-    let custom = fs::read_to_string(&fixture.local_unit).unwrap().replace(
-        "RestartSec=3\n",
-        "RestartSec=3\nEnvironmentFile=/etc/hyp.conf\n",
-    );
+    let custom = fs::read_to_string(&fixture.local_unit)
+        .unwrap()
+        .replace(" daemon\n", " daemon --config /etc/hyp.json\n");
+    assert!(custom.contains("--config /etc/hyp.json"));
     fs::write(&fixture.local_unit, &custom).unwrap();
     let report = run(
         fixture
@@ -430,6 +454,13 @@ async fn update_restarts_the_discovered_unit_after_the_binary_swap() {
         failed["warnings"]
             .to_string()
             .contains("Job for hyphae-daemon.service failed")
+    );
+    let crashed = run(&mut update("crash"), true);
+    assert_eq!(crashed["data"]["serviceRestarted"], false);
+    assert!(
+        crashed["data"]["serviceRestart"]["error"]
+            .to_string()
+            .contains("entered the failed state")
     );
     server.abort();
 }
