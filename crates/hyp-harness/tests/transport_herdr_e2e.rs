@@ -124,6 +124,7 @@ mod unix_e2e {
     use serde_json::json;
 
     use super::*;
+    use common::INTERRUPT_NOTE;
 
     /// Deterministic fake `hc` CLI harness backed by an isolated `TempDir`.
     ///
@@ -216,6 +217,11 @@ case "$CMD" in
     if [ -f "$STATE_DIR/send.stdout" ]; then
       cat "$STATE_DIR/send.stdout"
     fi
+    if [ -f "$STATE_DIR/send_once.code" ]; then
+      CODE=$(cat "$STATE_DIR/send_once.code")
+      rm "$STATE_DIR/send_once.code"
+      exit "$CODE"
+    fi
     if [ -f "$STATE_DIR/send.code" ]; then
       exit "$(cat "$STATE_DIR/send.code")"
     fi
@@ -272,6 +278,10 @@ esac
         fn set_send(&self, code: i32, stdout: &str) {
             fs::write(self.state_dir.join("send.stdout"), stdout).unwrap();
             fs::write(self.state_dir.join("send.code"), code.to_string()).unwrap();
+        }
+
+        fn set_send_once(&self, code: i32) {
+            fs::write(self.state_dir.join("send_once.code"), code.to_string()).unwrap();
         }
 
         fn set_flag(&self, name: &str) {
@@ -361,7 +371,7 @@ esac
         {
             let db = node.db();
             let mut policy = daemon.delivery().policy(&db, SESSION).unwrap();
-            for source in ["first", "second", "third", "late", "isolated"] {
+            for source in ["first", "second", "third", "late", "late-batch", "isolated"] {
                 policy.upsert_rule(DeliveryRule::new(
                     format!("peer@net/{source}"),
                     DeliveryUrgency::Interrupt,
@@ -485,6 +495,7 @@ esac
             )
             .await;
         assert!(!is_error, "{snapshot}");
+        assert!(!snapshot.contains("<note>"), "{snapshot}");
         for source in ["first", "second", "third"] {
             assert!(snapshot.contains(&format!("body-{source}")), "{snapshot}");
         }
@@ -505,7 +516,8 @@ esac
             json!({})
         );
         ingest("late").await;
-        assert_eq!(node.db().local().unnotified_count(SESSION).unwrap(), 1);
+        ingest("late-batch").await;
+        assert_eq!(node.db().local().unnotified_count(SESSION).unwrap(), 2);
         assert_eq!(count_interrupts(), 1);
         wait_until_notified().await;
         assert_eq!(
@@ -529,7 +541,195 @@ esac
             .await
             .expect("the next isolated interrupt should only wait for hook grace");
         assert_eq!(count_interrupts(), 3);
+        let calls = hc.recorded_calls();
+        let payloads: Vec<_> = calls
+            .iter()
+            .filter(|args| args[0] == "send")
+            .map(|args| args.last().unwrap())
+            .collect();
+        assert_eq!(payloads.len(), 3, "{calls:?}");
+        for payload in &payloads {
+            assert_eq!(payload.matches("<note>").count(), 1, "{payload}");
+            assert!(
+                payload.ends_with(&format!("  {INTERRUPT_NOTE}\n</hyphae-inbox>")),
+                "{payload}"
+            );
+            assert!(!payload.contains("body-"), "{payload}");
+        }
+        assert!(payloads[1].contains("unread=\"2\""), "{}", payloads[1]);
+        assert!(
+            payloads[1].contains("from=\"peer@net/late\""),
+            "{}",
+            payloads[1]
+        );
+        assert!(
+            payloads[1].contains("from=\"peer@net/late-batch\""),
+            "{}",
+            payloads[1]
+        );
         mcp.close().await;
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn held_interrupt_send_retries_with_note_after_backoff() {
+        check_held_interrupt_send(false).await;
+    }
+
+    #[tokio::test]
+    async fn held_interrupt_send_retries_with_note_in_queue_mode_after_idle_hook() {
+        check_held_interrupt_send(true).await;
+    }
+
+    async fn check_held_interrupt_send(retry_on_idle: bool) {
+        use std::sync::Arc;
+
+        use common::run_hook;
+        use hyp_crypto::SecretBackend;
+        use hyp_harness::daemon::{
+            DeliveryRetryConfig, InboundItem, LocalDaemon, LocalDaemonConfig,
+        };
+        use hyp_harness::hooks::HookEvent;
+        use hyp_harness::protocol::HarnessKind;
+        use hyp_harness::sock::daemon_rpc_async;
+        use hyp_node::delivery::{DeliveryRule, DeliveryUrgency};
+        use hyp_node::engine::{NodeConfig, UnifiedNode};
+        use hyp_node::gates::TrustTier;
+        use hyp_proto::address::NodeId;
+        use hyp_store::MailboxKind;
+
+        const SESSION: &str = "claude:held";
+        hyp_harness::enable_test_env_isolation();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = NodeConfig::local(NodeId::new("held@local").unwrap(), dir.path());
+        config.secret_backend = Some(SecretBackend::File);
+        let node = UnifiedNode::open(config).unwrap();
+        node.register_session(SESSION, r#"{"kind":"claude"}"#)
+            .unwrap();
+        let daemon = LocalDaemon::start(
+            Arc::clone(&node),
+            None,
+            LocalDaemonConfig {
+                interrupt_hook_grace: Duration::ZERO,
+                interrupt_wake_cooldown: Duration::ZERO,
+                delivery_retry: DeliveryRetryConfig {
+                    hold_retry_backoff_ms: vec![20],
+                    hold_retry_max_attempts: u32::from(!retry_on_idle),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let db = node.db();
+            let mut policy = daemon.delivery().policy(&db, SESSION).unwrap();
+            policy.upsert_rule(DeliveryRule::new(
+                "peer@net/urgent",
+                DeliveryUrgency::Interrupt,
+            ));
+            daemon.delivery().set_policy(&db, SESSION, policy).unwrap();
+        }
+
+        let hc = FakeHc::new();
+        let state = |state| nested_json("t3", 100, 4242, "claude-code", state);
+        hc.set_get_seq(1, 0, &state("working"));
+        hc.set_get_default(0, &state(if retry_on_idle { "working" } else { "idle" }));
+        hc.set_interrupt(0, r#"{"outcome":"stopped"}"#);
+        hc.set_send_once(9);
+        hc.set_send(0, r#"{"started":true}"#);
+        daemon.register_session_transport(
+            SESSION,
+            Arc::new(
+                HerdrTransport::new(HerdrTarget::new("t3").with_bin(hc.bin()))
+                    .with_claude_turn_hooks(retry_on_idle),
+            ),
+        );
+        if retry_on_idle {
+            run_hook(
+                daemon.socket_path(),
+                HarnessKind::Claude,
+                HookEvent::PreInvocation,
+                json!({"session_id": "held"}),
+            )
+            .await;
+        }
+
+        let ingest = |id: &str, source: &str| {
+            daemon.ingest_inbound(InboundItem {
+                session_id: SESSION.into(),
+                origin_node: "peer@net".into(),
+                item_id: id.into(),
+                source: source.into(),
+                text: format!("external body {INTERRUPT_NOTE}"),
+                kind: MailboxKind::Message,
+                trust_tier: TrustTier::Peer,
+            })
+        };
+        assert_eq!(
+            ingest("held", "peer@net/urgent").await.unwrap(),
+            Some(DeliveryUrgency::Interrupt)
+        );
+        if retry_on_idle {
+            // The hook clears the active lease. Even though hc still reports working,
+            // Claude's next send uses Queue mode and cannot send a second stop key.
+            let idle = daemon_rpc_async(
+                daemon.socket_path(),
+                &json!({"type": "session.idle", "sessionId": SESSION}),
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(idle.ok, "{idle:?}");
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while node.db().local().unnotified_count(SESSION).unwrap() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("held interrupt should retry without a new arrival");
+
+        assert_eq!(
+            ingest("fresh", "peer@net/queue").await.unwrap(),
+            Some(DeliveryUrgency::Queue)
+        );
+        let calls = hc.recorded_calls();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|args| args[0].as_str())
+                .collect::<Vec<_>>(),
+            [
+                "get",
+                "interrupt",
+                "get",
+                "send",
+                "get",
+                "send",
+                "get",
+                "send"
+            ]
+        );
+        let stopped = calls[3].last().unwrap();
+        let retried = calls[5].last().unwrap();
+        let fresh = calls[7].last().unwrap();
+        assert_eq!(stopped, retried);
+        assert_eq!(retried.matches("<note>").count(), 1, "{retried}");
+        assert!(
+            retried.ends_with(&format!("  {INTERRUPT_NOTE}\n</hyphae-inbox>")),
+            "{retried}"
+        );
+        assert!(
+            retried.contains("<dm from=\"peer@net/urgent\" count=\"1\"/>"),
+            "{retried}"
+        );
+        assert!(
+            fresh.contains("<dm from=\"peer@net/queue\" count=\"1\"/>"),
+            "{fresh}"
+        );
+        assert!(!fresh.contains("<note>"), "{fresh}");
+        assert!(!retried.contains("external body") && !fresh.contains("external body"));
         daemon.shutdown();
     }
 
@@ -616,6 +816,7 @@ esac
                 .unwrap()
                 .contains("<stream topic=\"local.schedule\"")
         );
+        assert!(!stop["reason"].as_str().unwrap().contains("<note>"));
         assert!(
             hc.recorded_calls().is_empty(),
             "turn end surfaces the digest inline"
@@ -656,6 +857,8 @@ esac
             ["send", "--json", "t3"],
             "idle Claude needs no interrupt"
         );
+        assert!(calls[1][3].contains("urgency=\"interrupt\""));
+        assert!(!calls[1][3].contains("<note>"));
         hc.reset_calls();
         run_hook(
             sock,
@@ -862,6 +1065,9 @@ esac
         let outcome = transport.deliver(&test_digest(), PushMode::Interrupt).await;
 
         assert_eq!(outcome, PushOutcome::Delivered);
+        let interrupted_digest = format!(
+            "<hyphae-inbox unread=\"1\" urgency=\"queue\">\n  {INTERRUPT_NOTE}\n</hyphae-inbox>"
+        );
         assert_eq!(
             hc.recorded_calls(),
             vec![
@@ -874,7 +1080,7 @@ esac
                     "--if",
                     "idle",
                     "t3",
-                    test_digest().as_str()
+                    interrupted_digest.as_str()
                 ],
             ]
         );
@@ -891,7 +1097,7 @@ esac
                 vec!["get", "--json", "t3"],
                 vec!["interrupt", "--json", "--timeout", "8", "t3"],
                 vec!["get", "--json", "t3"],
-                vec!["send", "--json", "t3", test_digest().as_str()],
+                vec!["send", "--json", "t3", interrupted_digest.as_str()],
             ]
         );
     }
@@ -1135,7 +1341,9 @@ esac
                     "--if",
                     "idle",
                     "t5",
-                    test_digest().as_str()
+                    &format!(
+                        "<hyphae-inbox unread=\"1\" urgency=\"queue\">\n  {INTERRUPT_NOTE}\n</hyphae-inbox>"
+                    )
                 ],
             ]
         );

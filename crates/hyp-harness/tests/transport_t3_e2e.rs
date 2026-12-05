@@ -36,7 +36,7 @@ use hyp_harness::transport::t3::{
     resolve_t3_caller_by_call_id, resolve_t3_thread_by_provider_session,
     resolve_t3_thread_by_provider_session_for_harness, t3_state_db_path, verify_t3_thread_exists,
 };
-use hyp_harness::transport::{PushMode, PushOutcome, PushTransport};
+use hyp_harness::transport::{InboxDigest, PushMode, PushOutcome, PushTransport};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -1116,11 +1116,17 @@ async fn push_transport_secret_store_queue_interrupt_and_fallback_secret_e2e() {
     assert!(last["commandId"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(last["messageId"].as_str().is_some_and(|s| !s.is_empty()));
 
+    let urgent =
+        InboxDigest::count_only(1, hyp_node::delivery::DeliveryUrgency::Interrupt).unwrap();
+    let idle_detail = idle_t.deliver_detailed(&urgent, PushMode::Interrupt).await;
+    assert_eq!(idle_detail.outcome, PushOutcome::Delivered);
+    let last = server.commands().pop().unwrap();
+    assert_eq!(last["dispatchMode"], json!({ "type": "start_immediately" }));
+    assert_eq!(last["text"], urgent.as_str());
+
     // 2. Active thread + Queue -> queue_after_active, PushOutcome::Delivered
     let steer_t = make_transport("thr-steer");
-    let queue_detail = steer_t
-        .deliver_detailed(&test_digest(), PushMode::Queue)
-        .await;
+    let queue_detail = steer_t.deliver_detailed(&urgent, PushMode::Queue).await;
     assert_eq!(queue_detail.outcome, PushOutcome::Delivered);
     assert!(!queue_detail.interrupted);
     assert_eq!(
@@ -1131,11 +1137,10 @@ async fn push_transport_secret_store_queue_interrupt_and_fallback_secret_e2e() {
         server.commands().last().unwrap()["dispatchMode"],
         json!({ "type": "queue_after_active" })
     );
+    assert_eq!(server.commands().last().unwrap()["text"], urgent.as_str());
 
     // 3. Active thread + Interrupt + supportsActiveSteering=true -> steer_active
-    let steer_detail = steer_t
-        .deliver_detailed(&test_digest(), PushMode::Interrupt)
-        .await;
+    let steer_detail = steer_t.deliver_detailed(&urgent, PushMode::Interrupt).await;
     assert_eq!(steer_detail.outcome, PushOutcome::Delivered);
     assert!(steer_detail.interrupted);
     assert_eq!(
@@ -1148,11 +1153,12 @@ async fn push_transport_secret_store_queue_interrupt_and_fallback_secret_e2e() {
         server.commands().last().unwrap()["dispatchMode"],
         json!({ "type": "steer_active", "targetRunId": "run-1" })
     );
+    assert_eq!(server.commands().last().unwrap()["text"], urgent.as_str());
 
     // 4. Active thread + Interrupt + supportsActiveSteering=false -> restart_active
     let restart_t = make_transport("thr-restart");
     let restart_detail = restart_t
-        .deliver_detailed(&test_digest(), PushMode::Interrupt)
+        .deliver_detailed(&urgent, PushMode::Interrupt)
         .await;
     assert_eq!(restart_detail.outcome, PushOutcome::Delivered);
     assert!(restart_detail.interrupted);
@@ -1165,6 +1171,13 @@ async fn push_transport_secret_store_queue_interrupt_and_fallback_secret_e2e() {
     assert_eq!(
         server.commands().last().unwrap()["dispatchMode"],
         json!({ "type": "restart_active", "targetRunId": "run-2" })
+    );
+    assert_eq!(
+        server.commands().last().unwrap()["text"],
+        format!(
+            "<hyphae-inbox unread=\"1\" urgency=\"interrupt\">\n  {}\n</hyphae-inbox>",
+            common::INTERRUPT_NOTE
+        )
     );
 
     // 5. Fallback secret name ("t3-session-token") when primary "t3-auth-token" is absent.

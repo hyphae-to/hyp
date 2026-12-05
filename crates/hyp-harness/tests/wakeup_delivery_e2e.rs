@@ -1945,6 +1945,7 @@ async fn test7_unified_hook_state_machine_interrupt_queue_notify_and_activity_le
     );
     assert!(post_int_ctx.contains("<dm from=\"peer@net/vip\" count=\"1\"/>"));
     assert!(!post_int_ctx.contains("URGENT_VIA_POST_TOOL"));
+    assert!(!post_int_ctx.contains("<note>"));
     tokio::time::sleep(Duration::from_millis(130)).await;
     assert!(
         nudge_xport.take().is_empty(),

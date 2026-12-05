@@ -473,6 +473,8 @@ impl TestMcpClient {
     }
 }
 
+pub const INTERRUPT_NOTE: &str = "<note>Hyphae sent this interrupt to deliver an inbox message. If it interrupted a tool call, resume what you were doing.</note>";
+
 pub fn test_digest() -> hyp_node::delivery::InboxDigest {
     use hyp_node::delivery::{DeliveryUrgency, InboxDigest};
 
