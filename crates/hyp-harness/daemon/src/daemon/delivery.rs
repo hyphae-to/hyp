@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyp_delivery_digest::selection::needs_midturn_reminder_timestamp;
-use hyp_delivery_digest::{
-    BuiltDigestBatch, DigestCandidate, DigestPolicy, DrainScope, InboxDigest, build_digest,
-};
+use hyp_delivery_digest::{DigestCandidate, DigestPolicy, DrainScope, InboxDigest, build_digest};
 use hyp_harness_ipc::protocol::HarnessKind;
 use hyp_harness_transport::transport::herdr::is_valid_herdr_template;
 use hyp_harness_transport::transport::openclaw::{
@@ -36,6 +34,12 @@ use super::{
     extract_backend_str, maybe_spawn_transport_probe, parse_gate_trust_tier, parse_human_auth_meta,
     raw_has_external_webhook_origin,
 };
+
+pub(super) struct SessionDigestBatch {
+    pub batch: PackedDeliveryBatch,
+    pub is_midturn_queue_reminder: bool,
+    unnotified_push_receipts: HashSet<String>,
+}
 
 impl LocalDaemonInner {
     pub(super) fn is_announcement_channel(&self, channel: Option<&str>) -> bool {
@@ -545,24 +549,12 @@ impl LocalDaemonInner {
         GateTrustTier::Peer
     }
 
-    /// Builds a unified RFC 0004 metadata-only XML [`PackedDeliveryBatch`] for `session_id`
-    /// from pending unread items.
+    /// Builds a metadata-only XML digest for pending unread items in `session_id`, filtered by `scope`.
     ///
     /// - Excludes already-notified items so push transports and hooks NEVER re-emit in a loop.
     /// - Strictly returns `None` when zero eligible unread items exist (even if `muted_count > 0`!).
     /// - **Security invariant (G3/G4):** When a `SecurityGatePipeline` is active, ONLY gate-cleared
     ///   rows (`reviewed_at IS NOT NULL OR human_auth_json IS NOT NULL`) are ever packed or delivered.
-    async fn build_batch_for_session(
-        self: &Arc<Self>,
-        session_id: &str,
-    ) -> Option<PackedDeliveryBatch> {
-        self.build_batch_for_session_scoped(session_id, DrainScope::PushFlush)
-            .await
-            .map(|built| built.batch)
-    }
-
-    /// Builds a unified RFC 0004 metadata-only XML [`PackedDeliveryBatch`] for `session_id`
-    /// filtered by `scope`.
     ///
     /// Scope semantics:
     /// - `DrainScope::MidTurn` (`PostToolUse`):
@@ -580,7 +572,7 @@ impl LocalDaemonInner {
         self: &Arc<Self>,
         session_id: &str,
         scope: DrainScope,
-    ) -> Option<BuiltDigestBatch> {
+    ) -> Option<SessionDigestBatch> {
         self.reconcile_session_inbox(session_id).await;
 
         let now = self.current_time_ms();
@@ -636,6 +628,7 @@ impl LocalDaemonInner {
         };
 
         let mut candidates = Vec::with_capacity(pending.len());
+        let mut unnotified_push_receipts = HashSet::new();
 
         for entry in pending {
             let meta = meta_snapshot.get(&entry.receipt);
@@ -648,6 +641,9 @@ impl LocalDaemonInner {
                 scope == DrainScope::TurnBoundary && meta.is_some_and(|m| m.claude_stop_handoff);
             let already_notified =
                 !stop_handoff && (entry.notified || meta.is_some_and(|m| m.notified));
+            if scope == DrainScope::PushFlush && !already_notified {
+                unnotified_push_receipts.insert(entry.receipt.clone());
+            }
 
             let parsed = hyp_node::delivery::ParsedMailboxSource::from_entry(&entry);
             let channel = meta.and_then(|m| m.channel.clone()).or(parsed.channel);
@@ -731,7 +727,11 @@ impl LocalDaemonInner {
         ) {
             built.batch.add_subscription_review(count);
         }
-        Some(built)
+        Some(SessionDigestBatch {
+            batch: built.batch,
+            is_midturn_queue_reminder: built.is_midturn_queue_reminder,
+            unnotified_push_receipts,
+        })
     }
 
     pub(super) fn record_subscription_review_if_shown(
@@ -771,6 +771,7 @@ impl LocalDaemonInner {
             let notified_ids: Vec<&str> = batch.receipt_ids.iter().map(String::as_str).collect();
             mark_receipts_notified(&db, session_id, &notified_ids);
         }
+        self.remove_interrupted_receipts(session_id, batch.receipt_ids.iter().map(String::as_str));
 
         self.record_subscription_review_if_shown(session_id, batch);
 
@@ -806,6 +807,20 @@ impl LocalDaemonInner {
         self.cancel_hold_retry(session_id);
         self.cancel_activity_grace(session_id);
         self.bump_ui_rev();
+    }
+
+    pub(super) fn remove_interrupted_receipts<'a>(
+        &self,
+        session_id: &str,
+        receipts: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.update_runtime(session_id, |runtime| {
+            if let Some(attached) = &mut runtime.attached_transport {
+                for receipt in receipts {
+                    attached.interrupted_receipts.remove(receipt);
+                }
+            }
+        });
     }
 
     /// Restores Focus-buffered `Notify` pending items when Focus Mode turns OFF (`focus off` /
@@ -1088,7 +1103,14 @@ impl LocalDaemonInner {
         let normal_grace = flush_mode == SessionFlushMode::Normal;
 
         loop {
-            let Some(batch) = self.build_batch_for_session(session_id).await else {
+            let Some(SessionDigestBatch {
+                batch,
+                unnotified_push_receipts,
+                ..
+            }) = self
+                .build_batch_for_session_scoped(session_id, DrainScope::PushFlush)
+                .await
+            else {
                 self.cancel_hold_retry(session_id);
                 break;
             };
@@ -1219,8 +1241,16 @@ impl LocalDaemonInner {
             {
                 self.maybe_lazy_hydrate_transport(session_id).await;
             }
-            let push_transport = self.attached_push_transport(session_id);
-            if let Some(transport) = push_transport {
+            let push_transport = self.session_runtime().get(session_id).and_then(|runtime| {
+                let attached = runtime.attached_transport.as_ref()?;
+                // Previously notified receipts can ride along in a new digest.
+                let after_interrupt = batch.receipt_ids.iter().any(|receipt| {
+                    attached.interrupted_receipts.contains(receipt)
+                        && unnotified_push_receipts.contains(receipt)
+                });
+                Some((Arc::clone(&attached.transport), after_interrupt))
+            });
+            if let Some((transport, after_interrupt)) = push_transport {
                 // Notify-only FYI batches NEVER wake an idle agent via an external L2 push
                 // transport (no wasted LLM turn for Focus Mode / burst-demoted chatter).
                 // They remain cleanly unread for TurnStart (`pre_turn`) digests and passive UIs,
@@ -1278,9 +1308,44 @@ impl LocalDaemonInner {
                     }
 
                     let batch_id = compute_batch_idempotency_id(session_id, &batch);
+                    let digest = batch.confirmed_digest();
+                    let interrupt_digest = after_interrupt.then(|| digest.with_interrupt_note());
                     let outcome = transport
-                        .deliver_digest(batch.confirmed_digest(), &batch_id, push_mode)
+                        .deliver_digest(
+                            interrupt_digest.as_ref().unwrap_or(digest),
+                            &batch_id,
+                            push_mode,
+                        )
                         .await;
+                    // Attribute a later push only when it carries receipts from this held send
+                    // on the same transport. Hook/waiter delivery uses the original batch.
+                    if matches!(
+                        outcome,
+                        PushOutcome::Hold {
+                            interrupted: true,
+                            ..
+                        }
+                    ) {
+                        self.update_runtime(session_id, |runtime| {
+                            if let Some(attached) = runtime
+                                .attached_transport
+                                .as_mut()
+                                .filter(|attached| Arc::ptr_eq(&attached.transport, &transport))
+                            {
+                                attached.interrupted_receipts = batch
+                                    .receipt_ids
+                                    .iter()
+                                    .filter(|receipt| unnotified_push_receipts.contains(*receipt))
+                                    .cloned()
+                                    .collect();
+                            }
+                        });
+                    } else if after_interrupt && matches!(outcome, PushOutcome::Reject { .. }) {
+                        self.remove_interrupted_receipts(
+                            session_id,
+                            batch.receipt_ids.iter().map(String::as_str),
+                        );
+                    }
                     if push_mode == PushMode::Interrupt
                         && matches!(
                             outcome,

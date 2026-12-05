@@ -295,6 +295,8 @@ impl Default for LocalDaemonConfig {
 struct AttachedPushTransport {
     transport: Arc<dyn PushTransport>,
     priority: u8,
+    /// Receipts whose interrupt was acknowledged but whose send is still on hold.
+    interrupted_receipts: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1860,6 +1862,7 @@ impl LocalDaemonInner {
             runtime.attached_transport.replace(AttachedPushTransport {
                 transport,
                 priority,
+                interrupted_receipts: HashSet::new(),
             })
         };
         // A transport's destructor may query the daemon.
@@ -3684,6 +3687,10 @@ impl LocalDaemonInner {
         // Clean up in-memory item_meta for acknowledged receipts, reset the mid-turn queue
         // reminder timer when unread queue traffic clears, and cancel any pending Tier 3 Hold retries.
         if result.acked_count > 0 {
+            self.remove_interrupted_receipts(
+                session_id,
+                result.items.iter().map(|item| item.receipt.as_str()),
+            );
             let any_queue_left = {
                 let mut guard = self.item_meta.lock_state("item_meta lock poisoned");
                 guard.get_mut(session_id).is_some_and(|map| {

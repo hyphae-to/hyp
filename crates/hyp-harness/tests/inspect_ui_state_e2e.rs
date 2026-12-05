@@ -1194,8 +1194,18 @@ async fn wait_subscribe_resolves_herdr_terminal_id_and_tcp_loopback_parity() {
     assert_eq!(ready["type"], "wait.ready");
     assert_eq!(ready["sessionId"], "claude:tcp-1");
 
-    // Ingest inbound DM -> waiter wakes immediately!
-    daemon
+    // Interrupt urgency wakes the waiter with an ordinary digest.
+    use hyp_node::delivery::{DeliveryRule, DeliveryUrgency};
+    {
+        let db = node.db();
+        let mut policy = daemon.delivery().policy(&db, "claude:tcp-1").unwrap();
+        policy.upsert_rule(DeliveryRule::new("bob@lap/dev", DeliveryUrgency::Interrupt));
+        daemon
+            .delivery()
+            .set_policy(&db, "claude:tcp-1", policy)
+            .unwrap();
+    }
+    let urgency = daemon
         .ingest_inbound(InboundItem {
             session_id: "claude:tcp-1".into(),
             origin_node: "bob@lap".into(),
@@ -1207,6 +1217,7 @@ async fn wait_subscribe_resolves_herdr_terminal_id_and_tcp_loopback_parity() {
         })
         .await
         .unwrap();
+    assert_eq!(urgency, Some(DeliveryUrgency::Interrupt));
 
     let items_line = tokio::time::timeout(
         Duration::from_secs(2),
@@ -1222,6 +1233,8 @@ async fn wait_subscribe_resolves_herdr_terminal_id_and_tcp_loopback_parity() {
     assert!(wait_txt.starts_with("<hyphae-inbox "));
     assert!(wait_txt.contains("<dm from=\"bob@lap/dev\" count=\"1\"/>"));
     assert!(!wait_txt.contains("hello over tcp"));
+    assert!(wait_txt.contains("urgency=\"interrupt\""));
+    assert!(!wait_txt.contains("<note>"));
 
     // Verify `session.summary` & debounced `ui/state.json` over loopback TCP match.
     let sum = rpc(
