@@ -1472,16 +1472,12 @@ fn self_update_signed_manifest_atomic_swap_rollback_tamper_and_fleet_all() {
 
     // Model the two copies older releases installed in Codex's active skill roots.
     let runtime = "---\nname: hyphae\ndescription: Mesh\n---\n<!-- hyphae:managed profile=codex transport=background-wait caps=core -->\n";
-    let setup = include_str!("../../../skills/hyp-setup/SKILL.md")
-        .replace("hyp-setup", "hyphae-setup")
-        .replace("skills/hyp-mesh/", "skills/hyphae/")
-        .replace("skills/hyp-schedule/", "skills/hyphae-schedule/")
-        .replace("/skills/hyp-panel/", "/skills/hyphae-panel/");
+    let setup = include_str!("common/hyphae-setup-v0.5.0.md");
     let prior_paths = [
         (".codex/skills/hyphae/SKILL.md", runtime),
         (".agents/skills/hyphae/SKILL.md", runtime),
-        (".codex/skills/hyphae-setup/SKILL.md", &setup),
-        (".agents/skills/hyphae-setup/SKILL.md", &setup),
+        (".codex/skills/hyphae-setup/SKILL.md", setup),
+        (".agents/skills/hyphae-setup/SKILL.md", setup),
     ];
     let active_profile = home.join("work-claude");
     let inactive_profile = home.join("unused-claude");
