@@ -409,8 +409,8 @@ hyp deploy check --url https://<hostname> --json
 ### F. Configure Event Streams & External Chat Bridges
 1. **GitHub Event Streams — ALWAYS explain Webhook vs. Local Polling BEFORE minting any token (even in Local mode!)**:
    - **Never silently assume "Local mode = polling"** without stating the trade-offs first — even a laptop user can expose a webhook via Tailscale Funnel / Cloudflare Tunnel or a Team Hub if they need real-time CI alerts:
-     - **Webhook (Hub node, or Local node behind Tailscale Funnel / Cloudflare Tunnel) — via compiled-in Rust `github-webhook` in `sources[]`, or optional `hyp plugin install webhook`**:
-       - Real-time (`<1–2s` latency), delivers **every** event type including live GitHub Actions CI pass/fail (`workflow_run`, `check_run`) and rich payloads.
+     - **Webhook (Hub node, or Local node behind Tailscale Funnel / Cloudflare Tunnel) through the compiled-in `github-webhook` in `sources[]`**:
+       - Delivers normalized events in real time, including GitHub Actions CI (`workflow_run`, `check_run`) and deployment creation and status. Select **Deployments** and **Deployment statuses** on the repository webhook to receive both deployment event types.
        - **Zero GitHub PAT required** (uses a shared HMAC-SHA256 webhook signing secret only, stored via `hyp secret set github-webhook-secret --web`).
        - Hub Nodes are the natural place to terminate GitHub webhooks once and fan normalized CloudEvents out over E2EE streams to paired developer laptops (use `"topic": "github-webhooks"` on hubs with guest pairing to keep private webhooks isolated from `"github"`).
      - **Local Polling (`github-public` + `repoTokens`) — zero-infra fallback behind NAT**:
