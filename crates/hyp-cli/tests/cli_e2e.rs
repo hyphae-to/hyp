@@ -774,6 +774,247 @@ fn node_start_parses_kv_namespaces_advertises_manifest_and_mcp_hyp_kv() {
     hub_proc.shutdown_gracefully();
 }
 
+#[tokio::test]
+async fn node_start_delivers_signed_github_deployment_webhooks_to_local_subscriber() {
+    use http::{Request, StatusCode};
+    use hyp_node::adapters::compute_hmac_sha256_header;
+    use hyp_node::engine::http_util::{HttpClient, full_body};
+
+    const REPO: &str = "lantern-labs/parcel-preview";
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SIGNING_SECRET: &str = "fixture-signing-secret";
+    const PRIVATE_MARKER: &str = "fixture-private-deployment-material";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let state = home.join("state");
+    fs::create_dir(&state).unwrap();
+    let state = state.to_str().unwrap();
+    let config = home.join("node.json");
+    fs::write(
+        &config,
+        json!({
+            "nodeId": "webhook-test",
+            "profile": "local",
+            "listen": {"bind": "127.0.0.1:0"},
+            "sources": [{
+                "id": "parcel-github",
+                "kind": "github-webhook",
+                "topic": "github-webhooks",
+                "exposeTopic": false,
+                "allowedRepos": [REPO],
+                "secret": {"secret": "github-webhook-secret"}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut secret = isolated_cmd(home)
+        .args([
+            "secret",
+            "set",
+            "github-webhook-secret",
+            "--state-dir",
+            state,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(secret.stdin.take().unwrap(), "{SIGNING_SECRET}").unwrap();
+    let output = secret.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let node = ManagedProcess::spawn(
+        "hyp node start (GitHub webhooks)",
+        isolated_cmd(home).args([
+            "node",
+            "start",
+            "--config",
+            config.to_str().unwrap(),
+            "--state-dir",
+            state,
+            "--json",
+        ]),
+    );
+    let startup = node.read_json_line(RPC_TIMEOUT);
+    assert_eq!(startup["ok"], true, "{startup}");
+    let socket = PathBuf::from(startup["data"]["socketPath"].as_str().unwrap());
+    let endpoint = startup["data"]["endpoint"].as_str().unwrap();
+    let url = format!("{endpoint}/v1/webhooks/github/parcel-github");
+    let mut mcp = McpSubprocess::spawn(home, &socket);
+    mcp.initialize(RPC_TIMEOUT);
+    let mut call = |tool, args| {
+        let (text, is_error) =
+            mcp.call_verified_claude(home, &socket, "parcel-watcher", tool, args, RPC_TIMEOUT);
+        assert!(!is_error, "{tool}: {text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    call(
+        "hyp_mesh",
+        json!({"action": "join", "handle": "parcel-watcher"}),
+    );
+    call(
+        "hyp_stream",
+        json!({
+            "action": "subscribe",
+            "topic": "local.github-webhooks",
+            "filters": [{"exact": {"repo": REPO}}],
+            "mode": "queue"
+        }),
+    );
+
+    let client = HttpClient::new().unwrap();
+    let post = async |event: &str, payload: &Value, signing_key: &str| {
+        let body = serde_json::to_vec(payload).unwrap();
+        let sig = compute_hmac_sha256_header(signing_key.as_bytes(), &body);
+        let request = Request::post(&url)
+            .header("content-type", "application/json")
+            .header("x-github-event", event)
+            .header("x-hub-signature-256", sig)
+            .body(full_body(body))
+            .unwrap();
+        let (status, _, bytes) = tokio::time::timeout(RPC_TIMEOUT, async {
+            let response = client.request(request).await.unwrap();
+            HttpClient::collect(response, 16 * 1024).await.unwrap()
+        })
+        .await
+        .expect("GitHub webhook HTTP response");
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+
+    let deployment = json!({
+        "action": "created",
+        "repository": {"full_name": REPO, "owner": {"login": "Lantern-Labs"}},
+        "sender": {"login": "parcel-bot", "type": "Bot"},
+        "deployment": {
+            "id": 601, "ref": "main", "sha": SHA, "environment": "preview",
+            "payload": {"token": PRIVATE_MARKER}, "description": PRIVATE_MARKER
+        },
+        "workflow_run": {"id": 780}
+    });
+    let mut status_update = deployment.clone();
+    status_update["deployment_status"] = json!({
+        "id": 602, "environment": "staging", "state": "success",
+        "description": PRIVATE_MARKER,
+        "environment_url": format!("https://preview.example.com/?token={PRIVATE_MARKER}"),
+        "log_url": format!("https://logs.example.com/?token={PRIVATE_MARKER}"),
+        "target_url": format!("https://target.example.com/?token={PRIVATE_MARKER}")
+    });
+
+    let (http_status, _) = post("deployment_status", &status_update, "wrong-signing-key").await;
+    assert_eq!(http_status, StatusCode::UNAUTHORIZED);
+    let mut wrong_repo = status_update.clone();
+    wrong_repo["repository"]["full_name"] = json!("lantern-labs/parcel-preview-extra");
+    let (http_status, response) = post("deployment_status", &wrong_repo, SIGNING_SECRET).await;
+    assert_eq!(http_status, StatusCode::OK);
+    assert_eq!(response["status"], "ignored", "{response}");
+    assert_eq!(response["reason"], "repo_not_allowed", "{response}");
+    let (http_status, response) = post("deployment", &status_update, SIGNING_SECRET).await;
+    assert_eq!(http_status, StatusCode::OK);
+    assert_eq!(response["status"], "ignored", "{response}");
+    assert_eq!(
+        response["reason"], "invalid_deployment_status",
+        "{response}"
+    );
+    assert!(
+        call("hyp_inbox", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let workflow = json!({
+        "action": "completed", "repository": {"full_name": REPO},
+        "workflow_run": {"id": 780, "conclusion": "success", "head_sha": SHA,
+                         "pull_requests": [{"number": 19}]}
+    });
+    let merged_pr = json!({
+        "action": "closed", "repository": {"full_name": REPO},
+        "pull_request": {"number": 19, "state": "closed", "merged": true}
+    });
+    // An empty status environment falls back to the deployment, even for long Unicode values.
+    let mut pending = deployment.clone();
+    pending["deployment"]["environment"] = json!("🕯".repeat(300));
+    pending["deployment_status"] = json!({"id": 603, "environment": "", "state": "pending"});
+
+    let mut published = Vec::new();
+    for (name, payload) in [
+        ("deployment", &deployment),
+        ("deployment_status", &status_update),
+        ("deployment_status", &pending),
+        ("workflow_run", &workflow),
+        ("pull_request", &merged_pr),
+    ] {
+        let (http_status, response) = post(name, payload, SIGNING_SECRET).await;
+        assert_eq!(http_status, StatusCode::OK, "{name}: {response}");
+        assert_eq!(response["status"], "published", "{name}: {response}");
+        assert_eq!(response["matched"], 1, "{name}: {response}");
+        published.push(response["eventId"].clone());
+    }
+
+    let inbox = call("hyp_inbox", json!({}));
+    assert!(
+        !inbox.to_string().contains(PRIVATE_MARKER),
+        "raw deployment fields leaked"
+    );
+    let events: Vec<Value> = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|item| {
+            let batch: Value = serde_json::from_str(item["text"].as_str().unwrap()).unwrap();
+            batch["events"].as_array().unwrap().clone()
+        })
+        .collect();
+    assert_eq!(events.len(), published.len(), "{inbox}");
+    let delivered: Vec<_> = published
+        .into_iter()
+        .map(|id| events.iter().find(|event| event["id"] == id).unwrap())
+        .collect();
+    let [created, succeeded, pending, workflow, merged] = delivered.as_slice() else {
+        unreachable!()
+    };
+
+    for event in [created, succeeded, pending] {
+        assert_eq!(event["repo"], REPO);
+        assert_eq!(event["source"], format!("github.com/{REPO}"));
+        assert_eq!(event["subject"], "deployments/601");
+        assert_eq!(event["action"], "created");
+        assert_eq!(event["actor"], "parcel-bot");
+        assert_eq!(event["hyphaesourcekind"], "external-webhook");
+        assert_eq!(event["data"]["deployment_id"], 601);
+        assert_eq!(event["data"]["head_sha"], SHA);
+        assert_eq!(event["data"]["ref"], "main");
+        assert_eq!(event["data"]["run_id"], 780);
+    }
+    let bounded_environment = format!("{}[...]", "🕯".repeat(251));
+    assert_eq!(created["type"], "com.github.deployment.created");
+    assert_eq!(created["data"]["environment"], "preview");
+    assert!(created["data"]["state"].is_null());
+    assert_eq!(succeeded["type"], "com.github.deployment_status.created");
+    assert_eq!(succeeded["data"]["deployment_status_id"], 602);
+    assert_eq!(succeeded["data"]["environment"], "staging");
+    assert_eq!(succeeded["data"]["state"], "success");
+    assert_eq!(pending["type"], "com.github.deployment_status.created");
+    assert_eq!(pending["data"]["deployment_status_id"], 603);
+    assert_eq!(pending["data"]["environment"], bounded_environment);
+    assert_eq!(pending["data"]["state"], "pending");
+    assert_eq!(workflow["type"], "com.github.workflow_run.completed");
+    assert_eq!(workflow["subject"], "actions/runs/780");
+    assert_eq!(workflow["data"]["conclusion"], "success");
+    assert_eq!(workflow["data"]["pr_numbers"], json!([19]));
+    assert_eq!(merged["type"], "com.github.pull_request.closed");
+    assert_eq!(merged["subject"], "pull/19");
+    assert_eq!(merged["data"]["state"], "merged");
+}
+
 #[test]
 fn shared_kv_takes_turns_without_move_messages_or_self_wakes() {
     use common::parse_json_stdout;

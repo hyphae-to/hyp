@@ -410,15 +410,26 @@ server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ port: server.ad
     #[cfg(unix)]
     #[test]
     fn slack_structured_inbox_and_reply_routing_through_compiled_mcp() {
+        run_bridge_inbox_suite("itest/suites/slack-inbox-reply.test.ts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn telegram_origin_reply_routing_through_compiled_mcp() {
+        run_bridge_inbox_suite("itest/suites/telegram-inbox-reply.test.ts");
+    }
+
+    #[cfg(unix)]
+    fn run_bridge_inbox_suite(suite: &str) {
         let Some(node_bin) = find_binary("node") else {
             return;
         };
         let output = Command::new(node_bin)
-            .args(["--test", "itest/suites/slack-inbox-reply.test.ts"])
+            .args(["--test", suite])
             .current_dir(repo_root())
             .env("HYP_BIN", hyp_bin())
             .output()
-            .expect("run synthetic Slack compiled MCP test");
+            .expect("run synthetic bridge compiled MCP test");
         assert!(
             output.status.success(),
             "{}\n{}",

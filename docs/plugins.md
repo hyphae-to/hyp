@@ -56,7 +56,7 @@ Pick the transport that matches your node topology:
 
 | Mode | Best Node Topology | Latency | Event Coverage | Auth / Secrets |
 | --- | --- | --- | --- | --- |
-| **Webhook (`github-webhook`) — Recommended whenever possible** | **Hub / Server Node (`profile: router`)** on a VPS, Fly.io, Docker + Caddy, Cloudflare Tunnel, or Tailscale Funnel | Real-time (`<1–2s`) | **All GitHub events**, including live CI pass/fail (`workflow_run`, `check_run`) and full payloads | **Zero GitHub PAT** — shared HMAC-SHA256 webhook secret only (`X-Hub-Signature-256`) |
+| **Webhook (`github-webhook`) — Recommended whenever possible** | **Hub / Server Node (`profile: router`)** or a local node behind an HTTPS proxy or tunnel | Real-time (`<1–2s`) | Normalized repository events including live CI (`workflow_run`, `check_run`), deployments, and deployment statuses | **Zero GitHub PAT** — shared HMAC-SHA256 webhook secret only (`X-Hub-Signature-256`) |
 | **Polling (`github-public` + `repoTokens`) — Zero-infra NAT fallback** | **Local Node (`profile: local`)** on a laptop behind NAT (or public read-only node) with no public webhook URL | ~30s avg / 60s max (`304 Not Modified` uses 0 quota) | Repo activity only (pushes, PRs, issues, comments, reviews, releases) — **GitHub's `/events` API does NOT emit `workflow_run` / `check_run` CI events** | Optional per-owner/per-repo fine-grained PATs via `repoTokens` (5,000 req/hr per owner token; 60 req/hr unauthenticated for public repos) |
 
 > **Rule of thumb:** **Hub Nodes (`profile: router`) are the natural place to terminate `github-webhook` deliveries** once and fan normalized CloudEvents out over E2EE streams to every paired laptop. Use **`github-public` + `repoTokens`** as the zero-infra fallback on a **Local Node (`profile: local`)** behind NAT when you don't have (or don't want to expose) a hub or public HTTPS endpoint yet.
@@ -109,7 +109,39 @@ The `github-webhook` source runs inside `hyp` and verifies `X-Hub-Signature-256`
 1. Add a `github-webhook` source to `node.json`. Give it a unique `id`, set `allowedRepos` to the repository slug, and use a private topic such as `github-webhooks`. Limit subscription grants on that topic to the intended peers.
 2. Store a unique shared secret with `hyp secret set github-webhook-secret --web` on the node that runs the receiver. Reference it as `"secret": { "secret": "github-webhook-secret" }` and restart the node.
 3. Expose `POST /v1/webhooks/github/<id>` through your public HTTPS proxy or tunnel. Route only the webhook endpoint if the node also serves private peer or admin routes.
-4. In the repository's **Settings → Webhooks → Add webhook**, enter the public payload URL, for example `https://hooks.example.com/v1/webhooks/github/org-github`. Choose **application/json**, enter the same secret, and select the events to deliver. Check **Recent Deliveries** to verify GitHub reached the receiver.
+4. In the repository's **Settings → Webhooks → Add webhook**, enter the public payload URL, for example `https://hooks.example.com/v1/webhooks/github/parcel-github`. Choose **application/json**, enter the same secret, and choose **Let me select individual events**. Select **Deployments** and **Deployment statuses** to receive both creation and status updates. Select **Workflow runs** or **Pull requests** too if you need those events. Check **Recent Deliveries** to verify GitHub reached the receiver.
+
+For example, a local node can receive signed deliveries for the fictitious repository `lantern-labs/parcel-preview` through its own HTTPS proxy or tunnel. Merge these settings into its `node.json` and route the public webhook path to the same path on the loopback listener.
+
+```json
+{
+  "profile": "local",
+  "listen": { "bind": "127.0.0.1:8790" },
+  "sources": [
+    {
+      "id": "parcel-github",
+      "kind": "github-webhook",
+      "topic": "github-webhooks",
+      "exposeTopic": false,
+      "allowedRepos": ["lantern-labs/parcel-preview"],
+      "secret": { "secret": "github-webhook-secret" }
+    }
+  ]
+}
+```
+
+An agent on that node can subscribe with `hyp_stream`.
+
+```json
+{
+  "action": "subscribe",
+  "topic": "local.github-webhooks",
+  "filters": [{ "exact": { "repo": "lantern-labs/parcel-preview" } }],
+  "mode": "queue"
+}
+```
+
+The CloudEvent types are `com.github.deployment.created` and `com.github.deployment_status.created`. Both use `deployments/<id>` as the subject and include `data.deployment_id`. The normalized data can also carry `ref`, `head_sha`, `environment`, and `run_id` when available. Status events add `deployment_status_id` and `state`, and use the status environment when it is present and nonempty. To receive only successful status updates, add `"type": "com.github.deployment_status.created"` and `"data.state": "success"` to the `exact` filter. Refs and environments are capped at 256 characters. The stream omits raw deployment payloads, descriptions, and URLs from these two event types.
 
 #### Webhook plugin migration
 

@@ -161,6 +161,7 @@
       ["herdr-mod/mods/hyphae-pane/hyphae.svg", false],
       ["herdr-mod/mods/hyphae-panel/mod.json", false],
       ["herdr-mod/mods/hyphae-panel/main.js", false],
+      ["herdr-mod/mods/hyphae-panel/attached-view.js", false],
       ["herdr-mod/mods/hyphae-panel/shared-client.js", false],
       ["herdr-mod/mods/hyphae-panel/kv-view.js", false],
       ["herdr-mod/mods/hyphae-panel/ui-snapshot.js", false],

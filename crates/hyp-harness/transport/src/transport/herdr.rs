@@ -259,6 +259,8 @@ impl HerdrTransport {
             initial_state
         };
 
+        let interrupt_digest = interrupted.then(|| digest.with_interrupt_note());
+        let text = interrupt_digest.as_ref().unwrap_or(digest).as_str();
         // Plain send retains hc's own draft and blocked-dialog guards.
         let send_out = if !self.claude_turn_hooks && current_state == "idle" {
             let args = [
@@ -267,16 +269,11 @@ impl HerdrTransport {
                 "--if",
                 "idle",
                 self.target.terminal_id.as_str(),
-                digest.as_str(),
+                text,
             ];
             runner.run(&self.target.bin, &args, self.send_timeout).await
         } else {
-            let args = [
-                "send",
-                "--json",
-                self.target.terminal_id.as_str(),
-                digest.as_str(),
-            ];
+            let args = ["send", "--json", self.target.terminal_id.as_str(), text];
             runner.run(&self.target.bin, &args, self.send_timeout).await
         };
 
@@ -1292,23 +1289,19 @@ mod tests {
                                 } else {
                                     initial
                                 };
+                                let digest = test_digest();
+                                let text = if initial == "working" {
+                                    "<hyphae-inbox unread=\"1\" urgency=\"queue\">\n  <note>Hyphae sent this interrupt to deliver an inbox message. If it interrupted a tool call, resume what you were doing.</note>\n</hyphae-inbox>"
+                                } else {
+                                    digest.as_str()
+                                };
                                 if expected_state == "idle" {
                                     assert_eq!(
                                         send_args,
-                                        &[
-                                            "send",
-                                            "--json",
-                                            "--if",
-                                            "idle",
-                                            "t3",
-                                            test_digest().as_str()
-                                        ]
+                                        &["send", "--json", "--if", "idle", "t3", text]
                                     );
                                 } else {
-                                    assert_eq!(
-                                        send_args,
-                                        &["send", "--json", "t3", test_digest().as_str()]
-                                    );
+                                    assert_eq!(send_args, &["send", "--json", "t3", text]);
                                 }
                             }
                         }

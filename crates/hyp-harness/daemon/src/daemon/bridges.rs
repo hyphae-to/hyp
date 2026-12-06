@@ -3,8 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use hyp_node::delivery::bridge_metadata::decode_telegram_bridge_body;
 use hyp_node::gates::TrustTier as GateTrustTier;
-use hyp_store::{BridgeLink, MailboxKind, NodeDb, PluginTargetHandoff, parse_address, uuid_v4};
+use hyp_store::{
+    BridgeLink, GateState, MailboxKind, NodeDb, PluginTargetHandoff, StoreError, parse_address,
+    uuid_v4,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -313,6 +317,52 @@ impl LocalDaemonInner {
             .await
     }
 
+    pub(super) async fn send_telegram_receipt_reply(
+        &self,
+        session_id: &str,
+        handle: &str,
+        to: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, (String, String)> {
+        if ["chatId", "channel", "replyTo", "threadTs", "files"]
+            .iter()
+            .any(|key| args.contains_key(*key))
+        {
+            return Err(invalid_request(
+                "Use the inbox item's reply arguments without destination overrides or files",
+            ));
+        }
+        let unavailable = || {
+            invalid_request(
+                "No replyable Telegram message matches this inbox receipt and destination",
+            )
+        };
+        let receipt = args
+            .get("replyToReceipt")
+            .and_then(Value::as_str)
+            .ok_or_else(unavailable)?;
+        let entry = match self.node.db().local().get_mailbox_entry(receipt) {
+            Ok(Some(entry))
+                if entry.session_id == session_id
+                    && entry.source == to
+                    && matches!(entry.gate_state, GateState::Pending | GateState::Delivered)
+                    && (entry.gate_state == GateState::Delivered
+                        || entry.reviewed_at.is_some()
+                        || self.current_gate().is_none()) =>
+            {
+                entry
+            }
+            Ok(_) | Err(StoreError::InvalidInput(_)) => return Err(unavailable()),
+            Err(error) => return Err(store_err_tuple(error)),
+        };
+        let (_, origin) = decode_telegram_bridge_body(&entry).ok_or_else(unavailable)?;
+        let mut post = self.prepare_bridge_post(session_id, handle, to, args)?;
+        // The plugin accepts this private object for receipt replies. Older plugins treat
+        // the object as an invalid explicit chat ID, so they cannot fall back to a default.
+        post.meta.insert("chatId".into(), json!(origin));
+        post.send().await
+    }
+
     fn prepare_bridge_post<'a>(
         &self,
         session_id: &str,
@@ -382,6 +432,9 @@ impl LocalDaemonInner {
             meta.insert("channel".into(), channel.clone());
         }
         if let Some(chat_id) = args.get("chatId").filter(|v| !v.is_null()) {
+            if plugin == "telegram" && !chat_id.is_string() {
+                return Err(invalid_request("Expected string 'chatId'"));
+            }
             meta.insert("chatId".into(), chat_id.clone());
         }
         if let Some(rxn) = reaction {

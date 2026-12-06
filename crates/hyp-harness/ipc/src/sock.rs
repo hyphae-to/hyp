@@ -320,36 +320,49 @@ pub async fn read_bounded_line_async(
     reader: &mut (impl AsyncBufRead + Unpin),
     max_bytes: usize,
 ) -> Result<Option<String>, SockError> {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
+    BoundedLineBuffer::default()
+        .read_line(reader, max_bytes)
+        .await
+}
+
+/// Retains partial NDJSON bytes across cancelled reads on the same input stream.
+#[derive(Default)]
+pub struct BoundedLineBuffer {
+    partial: Vec<u8>,
+}
+
+impl BoundedLineBuffer {
+    pub async fn read_line(
+        &mut self,
+        reader: &mut (impl AsyncBufRead + Unpin),
+        max_bytes: usize,
+    ) -> Result<Option<String>, SockError> {
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.partial.is_empty() {
+                    return Ok(None);
+                }
+                break;
             }
-            break;
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            if buf.len() + pos > max_bytes {
+            let newline = available.iter().position(|&b| b == b'\n');
+            let len = newline.unwrap_or(available.len());
+            if self.partial.len() + len > max_bytes {
                 return Err(SockError::LineTooLarge { max: max_bytes });
             }
-            buf.extend_from_slice(&available[..pos]);
-            reader.consume(pos + 1);
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
+            self.partial.extend_from_slice(&available[..len]);
+            reader.consume(len + usize::from(newline.is_some()));
+            if newline.is_some() {
+                if self.partial.last() == Some(&b'\r') {
+                    self.partial.pop();
+                }
+                break;
             }
-            break;
         }
-        let len = available.len();
-        if buf.len() + len > max_bytes {
-            return Err(SockError::LineTooLarge { max: max_bytes });
-        }
-        buf.extend_from_slice(available);
-        reader.consume(len);
+        String::from_utf8(std::mem::take(&mut self.partial))
+            .map(Some)
+            .map_err(|_| SockError::InvalidUtf8)
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|_| SockError::InvalidUtf8)
 }
 
 /// Serializes `packet` as one compact NDJSON line and flushes it to an async writer.

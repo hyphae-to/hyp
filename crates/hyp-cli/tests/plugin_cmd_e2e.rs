@@ -86,12 +86,12 @@ fn build_rs_pinned_digests_and_tree_hashes_match_sha2_crate_and_crlf_invariance(
         ("notion", PluginKind::Bridge, 2),
         ("claude-panel", PluginKind::Harness, 4),
         ("claude-code", PluginKind::Harness, 14),
-        ("herdr-mod", PluginKind::Harness, 13),
+        ("herdr-mod", PluginKind::Harness, 14),
         ("herdr-status", PluginKind::Harness, 2),
     ];
 
     assert_eq!(PINNED_PLUGINS.len(), expected_plugins.len());
-    assert_eq!(PINNED_PLUGIN_FILES.len(), 54);
+    assert_eq!(PINNED_PLUGIN_FILES.len(), 55);
     let plugins_dir = repo_root().join("plugins");
 
     for (spec, (exp_id, exp_kind, exp_count)) in PINNED_PLUGINS.iter().zip(expected_plugins.iter())

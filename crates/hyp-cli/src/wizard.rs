@@ -561,8 +561,9 @@ fn apply_desktop_mcp_config_with_manager(
             if let Some(manager) = manager {
                 let already_configured = inspect_desktop_mcp_plan(harness, home, cli_bin)
                     .is_some_and(|plan| plan.already_configured);
-                manager.for_claude_desktop().configure_mcp(
+                manager.configure_mcp(
                     HarnessKind::Claude,
+                    "claude-desktop",
                     &config_path,
                     cli_bin,
                     None,
@@ -2227,6 +2228,7 @@ fn is_stock_legacy_setup_skill(text: &str) -> bool {
     // The stock setup skill predates the managed runtime marker.
     const LEGACY_DIGESTS: &[&str] = &[
         "ed7a67f7478312e4b015ef58cb84fbe1ec77f1552d879070e2b88be1c3d76e7c",
+        "bc123918f223598bd5be307eddaca610e4b2a6e2436793de7d98dc4bd5f32a74",
         "5cf0b9add043fcbd1cf3ca318f0a84156298c3ef0aa27949c0c4096924a6ae81",
         "6b2060da1c820016c22d3e6217dfe87d2866074c82b00a3c50f4552d57dd078e",
         "4a336e5b76253e513b4f57edae22cc9fbb2640080294c5cf0622912c1fb02186",

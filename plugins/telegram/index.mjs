@@ -7,7 +7,7 @@
  *   TELEGRAM_TARGET                                - Target name (defaults to first target in hello)
  *   TELEGRAM_ALLOWED_CHATS                         - Optional comma-separated numeric chat IDs allowlist
  *   TELEGRAM_ALLOWED_USERS                         - Optional comma-separated numeric user IDs allowlist
- *   TELEGRAM_DEFAULT_CHAT / TELEGRAM_CHAT_ID       - Optional default numeric chat ID for outbound hyp_send replies
+ *   TELEGRAM_DEFAULT_CHAT / TELEGRAM_CHAT_ID       - Optional default numeric chat ID for sends without a message reference
  *   TELEGRAM_API_BASE                              - Optional API base URL override (default https://api.telegram.org)
  *   TELEGRAM_STATE_FILE                            - Optional path to persist polling offset JSON (defaults to $HYPHAE_STATE_DIR/telegram-offset.json when HYPHAE_STATE_DIR is set)
  */
@@ -130,6 +130,7 @@ if (allowedChats) {
   }
 }
 const lastMessageIdByChat = new Map();
+const isPositiveId = (id) => Number.isSafeInteger(id) && id > 0;
 
 if (!allowedChats && !allowedUsers && !allowAll) {
   throw new Error("Refusing to start Telegram bridge without TELEGRAM_ALLOWED_USERS or TELEGRAM_ALLOWED_CHATS (set TELEGRAM_ALLOW_ALL=1 to explicitly allow any Telegram user)");
@@ -142,7 +143,32 @@ const mesh = new MeshPluginClient({
     const reaction = hasReaction ? params.reaction.trim() : "";
     const text = typeof params.text === "string" ? params.text.trim() : "";
     if (!hasReaction && !text) throw new Error("text or reaction is required");
-    const explicitChatId = pickNonEmpty(params.chatId, params.to, params.channel);
+    // The daemon supplies a structured chatId only after resolving an authorized inbox receipt.
+    const origin = params.chatId && typeof params.chatId === "object" ? params.chatId : null;
+    const rawReplyTo = pickNonEmpty(params.replyTo);
+    let replyToMessageId;
+    let threadId;
+    let explicitChatId;
+    if (origin) {
+      if (!Number.isSafeInteger(origin.chat_id) || origin.chat_id === 0 || !isPositiveId(origin.message_id) ||
+          (origin.message_thread_id !== null && !isPositiveId(origin.message_thread_id))) {
+        throw new Error("Invalid Telegram inbox reply origin");
+      }
+      explicitChatId = String(origin.chat_id);
+      replyToMessageId = origin.message_id;
+      threadId = origin.message_thread_id;
+    } else {
+      explicitChatId = pickNonEmpty(params.chatId, params.to, params.channel);
+      if (rawReplyTo) {
+        if (!/^-?\d+$/.test(explicitChatId)) {
+          throw new Error("Telegram replyTo requires an explicit numeric chatId. For inbox messages, use the item's reply arguments.");
+        }
+        replyToMessageId = /^\d+$/.test(rawReplyTo) ? Number(rawReplyTo) : undefined;
+        if (!isPositiveId(replyToMessageId)) {
+          throw new Error("Invalid Telegram message_id in replyTo");
+        }
+      }
+    }
     let chatId = explicitChatId;
     if (!chatId) {
       if (defaultChatId) {
@@ -155,7 +181,7 @@ const mesh = new MeshPluginClient({
         chatId = seenAllowedChats.values().next().value;
       } else {
         throw new Error(
-          "No Telegram chatId specified and no recent inbound chat to reply to (pass chatId or set TELEGRAM_DEFAULT_CHAT)",
+          "No Telegram chatId specified and no recent inbound chat (pass chatId or set TELEGRAM_DEFAULT_CHAT)",
         );
       }
     }
@@ -167,16 +193,6 @@ const mesh = new MeshPluginClient({
         `Chat '${chatId}' is not an allowed or previously seen Telegram chat (configure TELEGRAM_ALLOWED_CHATS or TELEGRAM_DEFAULT_CHAT)`,
       );
     }
-    const rawReplyTo = params.replyTo !== undefined && params.replyTo !== null ? String(params.replyTo).trim() : "";
-    const parsedReplyTo = rawReplyTo && /^\d+$/.test(rawReplyTo) ? Number(rawReplyTo) : undefined;
-    const replyToMessageId =
-      parsedReplyTo !== undefined && Number.isSafeInteger(parsedReplyTo) && parsedReplyTo > 0
-        ? parsedReplyTo
-        : undefined;
-    if (hasReaction && rawReplyTo && replyToMessageId === undefined) {
-      throw new Error(`Invalid Telegram message_id in replyTo: '${rawReplyTo}'`);
-    }
-
     let targetMessageId;
     if (hasReaction) {
       targetMessageId = replyToMessageId ?? lastMessageIdByChat.get(chatId);
@@ -198,7 +214,12 @@ const mesh = new MeshPluginClient({
         const body = await telegramPost("sendMessage", {
           chat_id: chatId,
           text: chunks[i],
-          ...(i === 0 && replyToMessageId !== undefined ? { reply_to_message_id: replyToMessageId } : {}),
+          ...(threadId != null ? { message_thread_id: threadId } : {}),
+          ...(i === 0 && replyToMessageId !== undefined
+            ? origin
+              ? { reply_parameters: { message_id: replyToMessageId, allow_sending_without_reply: false } }
+              : { reply_to_message_id: replyToMessageId }
+            : {}),
         });
         const id = body.result?.message_id ?? null;
         if (i === 0) messageId = id;
@@ -292,7 +313,7 @@ while (true) {
           if (chatId) {
             seenAllowedChats.add(chatId);
           }
-          if (typeof msg.message_id === "number" && Number.isSafeInteger(msg.message_id) && msg.message_id > 0) {
+          if (isPositiveId(msg.message_id)) {
             if (chatId) {
               lastMessageIdByChat.set(chatId, msg.message_id);
               if (lastMessageIdByChat.size > 1000) {
@@ -318,6 +339,8 @@ while (true) {
               from_username: msg.from?.username ?? null,
               from_name: [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ") || null,
               reply_to_message_id: msg.reply_to_message?.message_id ?? null,
+              message_thread_id: msg.message_thread_id ?? null,
+              is_topic_message: msg.is_topic_message === true,
               text,
             },
           };

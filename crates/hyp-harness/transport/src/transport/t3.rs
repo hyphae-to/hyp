@@ -1558,9 +1558,7 @@ impl T3Transport {
             }
         };
 
-        let detail = self
-            .execute_rpc_delivery(&mut client, digest.as_str(), mode)
-            .await;
+        let detail = self.execute_rpc_delivery(&mut client, digest, mode).await;
         client.close().await;
         detail
     }
@@ -1568,7 +1566,7 @@ impl T3Transport {
     async fn execute_rpc_delivery(
         &self,
         client: &mut T3WsRpcClient,
-        text: &str,
+        digest: &InboxDigest,
         mode: PushMode,
     ) -> T3DeliveryDetail {
         let projection_res = match client
@@ -1627,6 +1625,10 @@ impl T3Transport {
         }
 
         let (dispatch_mode, interrupted) = select_dispatch_mode(projection, mode);
+        // Restart requests an interrupt. Native steering adds input to the running turn.
+        let interrupt_digest = matches!(dispatch_mode, T3DispatchMode::RestartActive { .. })
+            .then(|| digest.with_interrupt_note());
+        let text = interrupt_digest.as_ref().unwrap_or(digest).as_str();
 
         let dispatch_payload = json!({
             "type": "message.dispatch",

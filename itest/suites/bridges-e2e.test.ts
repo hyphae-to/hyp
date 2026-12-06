@@ -196,6 +196,7 @@ test("Bridges E2E — Telegram: full inbound->Claude->outbound+reaction loop, 42
           callTool(req, "hyp_send", {
             to: "telegram:personal",
             reaction: "👍",
+            chatId: "5001",
             replyTo: "77",
             text: `TG_ACK:${inboundMarker}`,
           }),

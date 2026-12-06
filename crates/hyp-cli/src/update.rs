@@ -1269,6 +1269,9 @@ fn run_update_apply(args: UpdateArgs) -> Result<ExitCode, CliError> {
             println!("      Plugins: {summary_str}");
         }
         println!("      Service: {}", service_restart.detail);
+        if let Some(unit_path) = &service_restart.unit_path {
+            println!("      Unit:    {unit_path}");
+        }
         if args.all {
             print_fleet_table(&fleet_plan);
         }
@@ -1317,21 +1320,23 @@ fn run_post_upgrade_service_restart(
             skipped: true,
             skip_reason: Some(reason.to_string()),
             error: None,
+            unit_path: None,
             detail: format!("skipped ({reason})"),
         };
     }
 
     let outcome = crate::service::restart_if_installed(None, state_dir_arg);
-    if let Some(ref err) = outcome.error {
+    if outcome.error.is_some() {
+        let detail = &outcome.detail;
         warnings.push(format!(
-            "Binary updated, but automatic background service restart failed ({err}); run `hyp service restart --json`."
+            "Binary updated. {detail}. Check the service with `hyp service status --json`."
         ));
         if !next.contains(&restart_cmd) {
             next.push(restart_cmd);
         }
     } else if outcome.skipped {
         warnings.push(outcome.detail.clone());
-        if !next.contains(&restart_cmd) {
+        if outcome.skip_reason.as_deref() != Some("masked") && !next.contains(&restart_cmd) {
             next.push(restart_cmd);
         }
     }

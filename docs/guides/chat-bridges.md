@@ -62,7 +62,9 @@ In any agent session (replace `my_assistant_bot` with your bot's Telegram userna
 - **List targets:** `hyp_bridge({ action: "targets" })`
 - **Link session:** `hyp_bridge({ action: "link", plugin: "telegram", target: "my_assistant_bot" })` *(automatically claims primary ownership if unowned unless `readOnly: true` is passed)*
 - **Hand off primary ownership:** `hyp_bridge({ action: "handoff", plugin: "telegram", target: "my_assistant_bot", handle: "codex" })`
-- **Reply or react:** `hyp_send({ to: "telegram:my_assistant_bot", text: "Tests are green." })` or `hyp_send({ to: "telegram:my_assistant_bot", reaction: "👍", replyTo: "<msg-id>" })`
+- **Reply or react:** Read `hyp_inbox` and copy the item's `reply.to` and `reply.replyToReceipt` into `hyp_send({ to, replyToReceipt, text: "Tests are green." })`. For a reaction, pass `reaction: "👍"`. The receipt routes to the original message in its chat and topic. The session must hold primary ownership of the bridge target.
+
+Older Telegram inbox items may lack `reply` because they were stored without chat or topic information. A direct `replyTo` requires the exact numeric `chatId`.
 
 ---
 

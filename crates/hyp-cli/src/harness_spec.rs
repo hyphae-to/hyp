@@ -84,6 +84,9 @@ impl HarnessSpec {
                 .iter()
                 .any(|profile| profile.config_dir.exists() || profile.mcp_file.exists());
         }
+        if self.kind == HarnessKind::Codex {
+            return self.config_location(home).exists();
+        }
         self.detection
             .iter()
             .any(|relative| relative_path(home, relative).exists())
@@ -94,6 +97,13 @@ impl HarnessSpec {
     }
 
     pub fn config_location(&self, home: &Path) -> PathBuf {
+        if self.kind == HarnessKind::Codex {
+            if let Some(dir) = crate::skillshare::Skillshare::detect(home)
+                .and_then(|manager| manager.codex_profile_dir())
+            {
+                return dir;
+            }
+        }
         relative_path(home, self.setup_location.trim_start_matches("~/"))
     }
 

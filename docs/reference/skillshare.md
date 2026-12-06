@@ -23,13 +23,13 @@ conflicts rather than overwriting another registration.
 
 | Integration | MCP ownership with Skillshare present |
 | --- | --- |
-| Claude Code, default profile | Skillshare |
+| Claude Code, default profile or mapped account | Skillshare |
 | Cursor, OpenCode JSON, Gemini | Skillshare |
 | Claude Desktop | Skillshare when its `--ephemeral` launch is compatible with the source definition |
 | Codex CLI/Desktop | Direct; Skillshare cannot express Codex-only optional environment forwarding in one shared server definition |
 | Antigravity plugin | Direct; Skillshare's native MCP target writes a different global configuration file |
 | OpenClaw, Herdr, T3 | Existing direct/native integration; no matching Skillshare MCP target |
-| Custom Claude accounts or OpenCode JSONC | Explicit mapping/migration required; existing configuration is preserved |
+| Unmapped Claude accounts or OpenCode JSONC | Explicit mapping or migration required |
 
 Codex still forwards `CODEX_HOME` and `HYPHAE_SOCKET` dynamically. They are absent
 from Codex's default MCP child environment. Skillshare represents forwarding as
@@ -45,6 +45,68 @@ arguments such as a legacy `--claude-channel` flag, a socket override, or Deskto
 and reports the conflict.
 Customized portable MCP fields require explicit migration rather than silently
 propagating one client's environment or credentials to every other client.
+
+## Claude and Codex session hooks
+
+With hook-capable Skillshare, setup and onboarding create **one hook entry named
+`hyphae`**. Each selected Claude or Codex account gets a binding for
+`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop`.
+Adding Codex later extends the same entry. Inspect the bindings and native paths
+with `skillshare hooks list -g --json`.
+
+For a custom profile, declare its directory in Skillshare first, for example
+`skillshare target add claude-work --agent claude --config-dir ~/.claude-work -g`.
+Then run `hyp setup --harness claude --claude-config-dir ~/.claude-work`.
+Codex accounts use `--agent codex` and select the directory through `CODEX_HOME`.
+The saved bindings use the account name, so a sync outside the launcher reaches
+the same files.
+
+Setup adopts recognizable native registrations in place. If an event was
+previously imported into its own Skillshare entry, setup transfers the Hyphae
+registration and retains other registrations under the old name. The native
+group and callback positions matter to Codex trust. A group that combines
+Hyphae and Herdr **inside the same callbacks array** needs a manual split.
+Record the matcher, handler order, timeouts and commands, split them under their
+respective owners, and review the resulting registrations in Codex `/hooks`.
+A shell wrapper that already runs the callback also needs an explicit migration.
+For Codex, check inline `[hooks]` in `config.toml` as well as `hooks.json`.
+Setup never approves commands. Review new or changed commands in the harness.
+
+To opt out of publishing the group, run `skillshare hooks disable hyphae -g`
+and `skillshare hooks sync -g`. Repeated setup respects the disabled source.
+Without Skillshare hook support, setup uses the native hook files.
+
+### Upgrading a Livery catalog
+
+A deployed Skillshare bundle can refer to an entry by name in several
+controller files. Make the migration in the Livery controller checkout.
+
+1. Inspect `skillshare hooks list -g --json` for each affected environment.
+   Record the enabled events, target accounts, native command order, and any
+   host exclusions. Use an isolated copy for the first migration.
+2. In `catalog/skillshare/config.yaml`, group the Hyphae registrations under
+   `hooks.entries.hyphae.bindings.<account>.events`. Copy the complete matcher
+   groups, including the original command, quoting, status message and timeout.
+   For an imported entry that also owns Herdr groups, keep its name and its
+   Herdr registrations. Retire only entries with no remaining callbacks.
+3. In `profiles/*.toml` replace retired IDs in the `hooks` lists. Update
+   `inventory.toml` host `add` and `remove` lists, including `hook:<id>`
+   references. Check `env-overrides/<target>.yaml` for `local_hooks` that
+   override catalog entries. Hosts that excluded the whole group must still
+   exclude it. A host that selected only some events needs a local definition
+   with that subset before it can inherit the new name.
+4. Preview each affected host with `liv plan --target <id>`. Verify the
+   rendered entries and ownership transfer in an isolated home. Where the old
+   per-event entries still own native groups, release them with
+   `skillshare hooks remove <old-id> --keep-files -g` before applying the
+   grouped source, retaining definitions for all remaining owners. Inspect the
+   entire `skillshare hooks sync --dry-run -g --json` plan. For exact native
+   groups awaiting adoption, preview `skillshare hooks sync hyphae <residual-ids> --replace --dry-run -g --json`
+   with only the IDs whose registrations you verified. Apply that command
+   without `--dry-run` using the preview's `--revision <id>`. A named sync can
+   also apply pending changes for other entries. Confirm two successive syncs
+   preserve the exact effective commands and their positions before rolling out
+   the reviewed configuration through the fleet owner.
 
 ## Backend selection from MCP initialization
 
@@ -73,7 +135,7 @@ verified.
 
 ## Contract tests
 
-The manager integration was exercised with Skillshare v0.33.0 and isolated homes:
+The real-manager suite uses isolated homes. Grouped hook cases run against Skillshare v0.37.1:
 
 ```sh
 cargo test -p hyp-cli --test skillshare_e2e -- --include-ignored --test-threads=1

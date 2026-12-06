@@ -1209,7 +1209,12 @@ mod tests {
     #[test]
     fn dry_run_does_not_mutate_disk_and_pinned_herdr_assets_are_present() {
         let spec = crate::plugin_cmd::pinned_spec_for("herdr-mod").expect("herdr-mod pinned spec");
-        assert_eq!(spec.files.len(), 13);
+        assert_eq!(spec.files.len(), 14);
+        assert!(
+            spec.files
+                .iter()
+                .any(|file| file.rel_path == "herdr-mod/mods/hyphae-panel/attached-view.js")
+        );
         assert_eq!(spec.tree_sha256.len(), 64);
 
         let tmp = TempDir::new().unwrap();
