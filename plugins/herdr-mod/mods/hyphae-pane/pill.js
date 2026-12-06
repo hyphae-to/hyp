@@ -11,7 +11,7 @@
 
 import { div, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { layout, openOverlay, run, setShared } from "herdr";
+import { focused, layout, openOverlay, run, setShared } from "herdr";
 import {
   resolveHyphaeDock,
   formatPillMetrics,
@@ -29,6 +29,7 @@ export { formatPillMetrics };
  */
 export function openHyphaeInspector({ terminal, entry }) {
   const { machine, rawTid, address } = parseTerminalAddress(terminal);
+  const active = focused();
   setShared("hyphae.selected", {
     terminal: address ?? terminal ?? null,
     machine,
@@ -36,6 +37,8 @@ export function openHyphaeInspector({ terminal, entry }) {
     sessionId: entry?.sessionId ?? null,
     pinned: true,
     at: Date.now(),
+    tab: active?.tab ?? null,
+    focusedTerminal: active?.terminal ?? null,
   });
 
   const dock = resolveHyphaeDock(layout());

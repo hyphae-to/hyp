@@ -35,6 +35,7 @@ import {
   hyphaeCloseTarget,
   formatRelativeAge,
   getEffectiveQuarantinedCount,
+  parseTerminalAddress,
   qualifyChannelTarget,
   resolveSessionById,
   sanitizeUiText,
@@ -43,6 +44,7 @@ import {
 } from "./shared-client.js";
 
 import { KvBrowser, combineKvInspection, readKvCommandData } from "./kv-view.js";
+import { createAttachedView } from "./attached-view.js";
 
 const TABS = [
   { id: "subs", label: "Subs" },
@@ -83,7 +85,9 @@ export default class HyphaePanel extends View {
     this.kvCursor = 0;
     this.overrideTerminal = initialProps?.terminal ?? null;
     this.overrideSessionId = null;
-    this.lastFocusedTerminal = checking() ? null : focused()?.terminal ?? null;
+    const active = checking() ? null : focused();
+    this.lastFocusedTab = active?.tab ?? null;
+    this.lastFocusedTerminal = active?.terminal ?? null;
     this.lastSelectedAt = 0;
     this.busy = false;
     this.statusNote = null;
@@ -118,7 +122,8 @@ export default class HyphaePanel extends View {
       shared,
       setShared,
       terminals,
-    });
+    }, { compactRemote: true });
+    this.attachedView = createAttachedView({ terminals, exec });
 
     if (checking()) return;
 
@@ -143,6 +148,7 @@ export default class HyphaePanel extends View {
       if (target.machine) {
         this.client.ensureRemoteFresh(target.machine, timerCx, false);
       }
+      this.refreshAttachment(target, timerCx);
     });
 
     cx.spawn(async (cmdCx) => {
@@ -160,6 +166,7 @@ export default class HyphaePanel extends View {
 
   async close(_cx) {
     this.kv.reset();
+    this.attachedView.clear();
     if (this.client) {
       this.client.dispose();
     }
@@ -187,7 +194,18 @@ export default class HyphaePanel extends View {
     const at = Number(sel.at) || 0;
     if (at <= this.lastSelectedAt) return;
     this.lastSelectedAt = at;
-    this.lastFocusedTerminal = focused()?.terminal ?? null;
+    const active = focused();
+    const tab = active?.tab ?? null;
+    const terminal = active?.terminal ?? null;
+    // Shared selections survive panel remounts. A pick from another tab or
+    // focus context must not replace the terminal the user is now viewing.
+    if (Object.hasOwn(sel, "tab")) {
+      if (sel.tab !== tab || sel.focusedTerminal !== terminal) return;
+    } else if (sel.terminal !== terminal) {
+      return;
+    }
+    this.lastFocusedTab = tab;
+    this.lastFocusedTerminal = terminal;
     if (sel.terminal) {
       this.overrideTerminal = sel.terminal;
       this.overrideSessionId = sel.sessionId ?? null;
@@ -199,8 +217,11 @@ export default class HyphaePanel extends View {
 
   resolveTarget() {
     const f = focused();
+    const activeTab = f?.tab ?? null;
     const activeTerminal = f?.terminal ?? null;
-    if (activeTerminal && activeTerminal !== this.lastFocusedTerminal) {
+    if (activeTab !== this.lastFocusedTab ||
+        (activeTerminal && activeTerminal !== this.lastFocusedTerminal)) {
+      this.lastFocusedTab = activeTab;
       this.lastFocusedTerminal = activeTerminal;
       this.overrideTerminal = null;
       this.overrideSessionId = null;
@@ -209,22 +230,18 @@ export default class HyphaePanel extends View {
 
     if (chosenTerminal) {
       const resolved = this.client.resolveTerminal(chosenTerminal);
-      if (resolved.entry) {
-        return {
-          terminal: resolved.address,
-          machine: resolved.machine,
-          rawTid: resolved.rawTid,
-          sessionId: resolved.entry.sessionId,
-          entry: resolved.entry,
-          snapshot: resolved.snapshot,
-        };
-      }
+      const sessionPinned = this.overrideTerminal && this.overrideSessionId;
+      const attached = resolved.entry || sessionPinned
+        ? null
+        : this.attachedView?.resolve(resolved.address, resolved.snapshot);
+      const entry = resolved.entry ?? attached?.entry ?? null;
       return {
         terminal: resolved.address,
         machine: resolved.machine,
         rawTid: resolved.rawTid,
-        sessionId: null,
-        entry: null,
+        sessionId: entry?.sessionId ?? null,
+        entry,
+        via: attached?.via ?? null,
         snapshot: resolved.snapshot,
       };
     }
@@ -254,10 +271,19 @@ export default class HyphaePanel extends View {
     };
   }
 
+  refreshAttachment(target, cx, force = false) {
+    if (target.terminal && (!target.entry || target.via) && !(this.overrideTerminal && this.overrideSessionId)) {
+      this.attachedView.refresh(target.terminal, target.snapshot, cx, force);
+    } else {
+      this.attachedView.clear();
+    }
+  }
+
   refresh(cx) {
     if (checking()) return;
     const target = this.resolveTarget();
     this.statusError = null;
+    this.refreshAttachment(target, cx, true);
     if (this.tab === "kv") {
       this.runKv(target, cx, async (runKv) => {
         await this.kv.inspect(runKv);
@@ -273,6 +299,7 @@ export default class HyphaePanel extends View {
   runAction(action, payload, noteOnOk, cx) {
     if (this.busy || checking()) return;
     const target = this.resolveTarget();
+    if (target.via) return;
     if (!target.entry || !target.sessionId) {
       this.statusError = "No active Hyphae session selected.";
       cx.notify();
@@ -364,11 +391,10 @@ export default class HyphaePanel extends View {
           ? "No session"
           : "Hyphae";
 
-    const termBadge = target.terminal
-      ? sanitizeUiText(target.terminal, 28)
-      : entry?.harness
-        ? sanitizeUiText(entry.harness, 16)
-        : null;
+    const displayTerminal = target.via ? `via ${parseTerminalAddress(target.via).rawTid}` : target.terminal;
+    const termBadge = displayTerminal
+      ? sanitizeUiText(displayTerminal, 28)
+      : sanitizeUiText(entry?.harness, 16);
 
     const transportLabel = entry?.transportKind ? sanitizeUiText(entry.transportKind, 18) : null;
     const sage = t.done || t.ansi2 || t.accent;
@@ -475,7 +501,7 @@ export default class HyphaePanel extends View {
       .gap(6)
       .border_b(1)
       .border_color(t.border)
-      .when(Boolean(entry), (el) =>
+      .when(Boolean(entry) && !target.via, (el) =>
         el.child(
           h_flex()
             .gap(6)
@@ -517,6 +543,13 @@ export default class HyphaePanel extends View {
               b.child(div().text_size(10.5).text_color(t.dim).child("Applying…"))
             )
         )
+      )
+      .when(Boolean(target.via), (el) =>
+        el.child(div().text_size(10.5).text_color(t.dim).child([
+          "Attached view · Read only",
+          entry.focusMode ? "Focus ON" : null,
+          entry.mutedAll ? "Muted (*)" : null,
+        ].filter(Boolean).join(" · ")))
       )
       .when(quarantinedTotal > 0, (el) =>
         el.child(
@@ -652,7 +685,7 @@ export default class HyphaePanel extends View {
       );
   }
 
-  renderSubsTab(t, entry) {
+  renderSubsTab(t, entry, canControl) {
     const bridges = Array.isArray(entry?.details?.bridges) ? entry.details.bridges : [];
     const subs = Array.isArray(entry?.details?.subscriptions) ? entry.details.subscriptions : [];
     if (bridges.length === 0 && subs.length === 0) {
@@ -761,7 +794,7 @@ export default class HyphaePanel extends View {
                 .text_color(uColor)
                 .child(mode)
             )
-            .child(
+            .when(canControl, (row) => row.child(
               div()
                 .id(`hyphae-unsub-${sub.id || idx}`)
                 .flex_none()
@@ -785,7 +818,7 @@ export default class HyphaePanel extends View {
                   )
                 )
                 .child("×")
-            )
+            ))
         )
         .child(
           h_flex()
@@ -816,7 +849,7 @@ export default class HyphaePanel extends View {
     return [...cards, ...subCards];
   }
 
-  renderQueueTab(t, entry) {
+  renderQueueTab(t, entry, canControl) {
     const breakdown = entry?.unreadBreakdown ?? {};
     const items = Array.isArray(entry?.details?.queuedItems) ? entry.details.queuedItems : [];
     const nowMs = Date.now();
@@ -923,7 +956,7 @@ export default class HyphaePanel extends View {
                   .when(Boolean(age), (el) => el.child(div().flex_none().child(age)))
               )
           )
-          .child(
+          .when(canControl, (row) => row.child(
             div()
               .id(`hyphae-q-mute-${item.receipt || i}`)
               .flex_none()
@@ -946,14 +979,14 @@ export default class HyphaePanel extends View {
                 )
               )
               .child("Mute")
-          )
+          ))
       );
     }
 
     return rows;
   }
 
-  renderRulesTab(t, entry) {
+  renderRulesTab(t, entry, canControl) {
     const mutes = Array.isArray(entry?.details?.mutes) ? entry.details.mutes : [];
     const rules = Array.isArray(entry?.details?.rules) ? entry.details.rules : [];
     const rows = [];
@@ -1057,7 +1090,7 @@ export default class HyphaePanel extends View {
                 .text_color(t.dim)
                 .child(scope)
             )
-            .child(
+            .when(canControl, (row) => row.child(
               div()
                 .id(`hyphae-unmute-${i}-${pattern}`)
                 .flex_none()
@@ -1080,7 +1113,7 @@ export default class HyphaePanel extends View {
                   )
                 )
                 .child("Unmute")
-            )
+            ))
         );
       }
     }
@@ -1135,7 +1168,7 @@ export default class HyphaePanel extends View {
                 .text_color(t.foreground)
                 .child(ruleTarget)
             )
-            .child(
+            .when(canControl, (row) => row.child(
               div()
                 .id(`hyphae-rule-cycle-${i}-${ruleTarget}`)
                 .flex_none()
@@ -1160,7 +1193,8 @@ export default class HyphaePanel extends View {
                   )
                 )
                 .child(`${delivery} ↻`)
-            )
+            ))
+            .when(!canControl, (row) => row.child(div().text_size(10.5).text_color(uColor).child(delivery)))
         );
       }
     }
@@ -1287,7 +1321,7 @@ export default class HyphaePanel extends View {
                 .text_color(t.dim)
                 .child(mode)
             )
-            .child(
+            .when(!target.via, (row) => row.child(
               div()
                 .id(`hyphae-leave-${i}-${chName}`)
                 .flex_none()
@@ -1305,7 +1339,7 @@ export default class HyphaePanel extends View {
                   this.runAction("leave", { channel: leaveTarget }, `Left ${displayChannel}`, clickCx)
                 )
                 .child("Leave")
-            )
+            ))
         );
       }
     }
@@ -1463,7 +1497,7 @@ export default class HyphaePanel extends View {
     const msg = remoteStatus?.error
       ? `Remote ${sanitizeUiText(target.machine, 24)}: ${remoteStatus.error}`
       : !target.snapshot
-        ? "Waiting for local Hyphae daemon (`hyp node start`)…"
+        ? target.machine ? "Waiting for remote Hyphae state…" : "Waiting for local Hyphae daemon (`hyp node start`)…"
         : target.terminal
           ? `Terminal ${sanitizeUiText(target.terminal, 28)} is not enrolled in Hyphae.`
           : "Focus a Herdr terminal running an agent to inspect its Hyphae thread.";
@@ -1518,7 +1552,9 @@ export default class HyphaePanel extends View {
       }
     }
     const entry = target.entry;
-    const showMuteInput = Boolean(entry) && this.tab === "rules";
+    if (!checking()) this.refreshAttachment(target, cx);
+    const canControl = !target.via;
+    const showMuteInput = Boolean(entry) && canControl && this.tab === "rules";
     const canSubmitMute = Boolean(this.muteText.trim()) && !this.busy;
 
     let bodyRows;
@@ -1527,11 +1563,11 @@ export default class HyphaePanel extends View {
     } else if (!entry && this.tab !== "mesh") {
       bodyRows = this.renderEmptyState(t, target);
     } else if (this.tab === "subs") {
-      bodyRows = this.renderSubsTab(t, entry);
+      bodyRows = this.renderSubsTab(t, entry, canControl);
     } else if (this.tab === "queue") {
-      bodyRows = this.renderQueueTab(t, entry);
+      bodyRows = this.renderQueueTab(t, entry, canControl);
     } else if (this.tab === "rules") {
-      bodyRows = this.renderRulesTab(t, entry);
+      bodyRows = this.renderRulesTab(t, entry, canControl);
     } else {
       bodyRows = this.renderMeshTab(t, target);
     }
